@@ -16,6 +16,7 @@
     "check:spec-route-parity": "tsx scripts/check-spec-route-parity.ts",
     "tams:backfill": "tsx scripts/tams-backfill.ts",
     "objectkey:backfill": "tsx scripts/objectkey-backfill.ts",
+    "sweep:orphaned-output": "tsx scripts/orphaned-output-sweep.ts",
     "postversion": "git push && git push --tags"
   },
   "dependencies": {
