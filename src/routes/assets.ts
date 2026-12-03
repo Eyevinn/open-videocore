@@ -508,6 +508,13 @@ const metadataSchema = z.record(z.unknown());
 const tagSchema = z.string().min(1).max(128);
 const tagsSchema = z.array(tagSchema).max(128);
 
+// Media ID is deliberately NOT a member of this schema (ADR-028 D7, issue
+// #1366). This is a plain `z.object`, so Zod STRIPS unknown keys: a client that
+// sends `mediaId` has it removed here, and `CreateAssetInput`
+// (src/data/asset-repo.ts) carries no such field for it to land in. The
+// published contract agrees — `openapi.json` -> `paths./api/v1/assets/.post
+// .requestBody.content.application/json.schema` is `additionalProperties:
+// false` with no `mediaId` property.
 const createSchema = z.object({
   name: z.string().min(1).max(256),
   // Optional caller-supplied slug (issue #131). Bounded; the repository
@@ -522,7 +529,11 @@ const createSchema = z.object({
 });
 
 // PATCH: all fields optional; at least one is required. `status` is checked
-// against the state machine in the repository layer. `metadata` here is
+// against the state machine in the repository layer. `mediaId` is absent for the
+// same reason it is absent from `createSchema` (ADR-028 D7, issue #1366): it is
+// system-minted provenance under `administrative`, never editorial content, so
+// a supplied value is stripped by this plain `z.object` and `UpdateAssetInput`
+// has no field for it — exactly how `externalIdentifiers` is kept out. `metadata` here is
 // SHALLOW-MERGED into the asset's existing metadata (issue #12) — to replace
 // the whole object use PUT /:id/metadata instead.
 const updateSchema = z
@@ -1389,6 +1400,26 @@ const assetSchema = z.object({
   // Human-readable, URL-safe slug (issue #131). Present on assets created after
   // slugs were introduced; absent/undefined for pre-existing slug-less assets.
   slug: z.string().optional(),
+  // Media ID (ADR-028, issue #1366): `<CODE>-<NUMBER>` — a four-character
+  // per-workspace code plus a monotonic running number, zero-padded to six
+  // digits and WIDENING past 999999 (so nothing may assume a fixed length).
+  // READ-ONLY: minted by the repository on create and absent from BOTH
+  // `createSchema` and `updateSchema`, which are plain (non-passthrough) Zod
+  // objects, so a client-supplied `mediaId` is stripped before the body ever
+  // reaches `repo.create`/`repo.update` and `CreateAssetInput`/
+  // `UpdateAssetInput` have no field for it to land in. Optional here because
+  // assets created before #1366 carry none until the backfill runs.
+  mediaId: z
+    .string()
+    .optional()
+    .describe(
+      'Short, human-quotable permanent identifier: a four-character workspace ' +
+        'code (Crockford base32, no I/L/O/U) plus a per-workspace running ' +
+        'number, zero-padded to six digits and widening past 999999 — do not ' +
+        'assume a fixed total length. Minted server-side on create and never ' +
+        'reissued, including after archive or purge. Read-only: a value sent ' +
+        'in a create or update body is ignored.'
+    ),
   description: z.string().optional(),
   status: statusSchema,
   // Editorial review state (issue #134), INDEPENDENT of `status`. Optional so
