@@ -15,6 +15,7 @@
 import { ulid } from 'ulid';
 import { withinCreatedRange } from './created-range.js';
 import { currentDocumentStackName } from '../services/request-stack-context.js';
+import { InMemoryMediaIdMinter } from './media-id.js';
 // Shared DRM vocabulary (ADR-008 §5.1/§8), in its own module so the asset model
 // and the per-execution request (pipeline-repo.ts) import the same enums
 // without importing each other.
@@ -842,6 +843,18 @@ export type Asset = {
   // behaviour (the first-listed stack). Not exposed on UpdateAssetInput — an
   // asset's stack never changes.
   stackName?: string;
+  // Media ID (ADR-028, issue #1366): the short, human-quotable permanent
+  // identifier `<CODE>-<NUMBER>` (e.g. `A7KD-000001`), where the code is
+  // assigned once per workspace and the number comes from a monotonic
+  // per-workspace counter. Minted by the repository on create and never
+  // reissued — not after archive, not after purge.
+  //
+  // READ-ONLY on the API: it is deliberately absent from both CreateAssetInput
+  // and UpdateAssetInput below, so a client-supplied value has nowhere to land
+  // (the route body schemas strip unknown keys, and the published create body
+  // is additionalProperties: false). Optional on the type because assets created
+  // before #1366 carry none until the backfill runs.
+  mediaId?: string;
   createdAt: string;
   updatedAt: string;
 };
@@ -1835,6 +1848,12 @@ export class InMemoryAssetRepository implements AssetRepository {
   // every `{ resourceType: 'asset' }` Mango selector. The value is unused (only
   // membership matters for the read path); a boolean keeps the intent explicit.
   private readonly tombstones = new Set<string>();
+  // In-process Media ID minter (ADR-028 §6.4, issue #1366): one code per
+  // repository instance (a repository instance IS one workspace here) plus a
+  // monotonic counter, so bare local runs with no CouchDB still mint Media IDs.
+  // Monotonic and independent of `store`/`tombstones`, so archiving or purging
+  // the highest-numbered asset cannot cause reuse.
+  private readonly mediaIds = new InMemoryMediaIdMinter();
 
   async create(input: CreateAssetInput): Promise<Asset> {
     if (input.parentId) {
@@ -1854,6 +1873,8 @@ export class InMemoryAssetRepository implements AssetRepository {
       id: localId,
       name: input.name,
       slug,
+      // Media ID (issue #1366), minted here and never accepted from `input`.
+      mediaId: this.mediaIds.mint(),
       description: input.description,
       status: 'uploading',
       parentId: input.parentId,

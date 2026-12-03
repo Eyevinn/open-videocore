@@ -533,6 +533,7 @@ Response 200 (application/json)
       "createdAt": "string",
       "updatedAt": "string",
       "slug": "string",
+      "mediaId": "string",
       "description": "string",
       "reviewState": "draft",
       "deleteLock": {
@@ -550,8 +551,7 @@ Response 200 (application/json)
           "thumbnails": null
         },
         "rehydrating": []
-      },
-      "parentId": "string"
+      }
     }
   ],
   "limit": 0,
@@ -594,6 +594,7 @@ Response 201 (application/json)
   "createdAt": "string",
   "updatedAt": "string",
   "slug": "string",
+  "mediaId": "string",
   "description": "string",
   "reviewState": "draft",
   "deleteLock": {
@@ -616,10 +617,10 @@ Response 201 (application/json)
         "startedAt": "string"
       }
     ]
-  },
-  "parentId": "string"
+  }
 }
 Field notes- name — Canonical editorial title of the asset. Set on ingest via title (or the legacy name alias) and persisted to descriptive.title; this is the single documented location for title across GET, list, and search responses. There is no separate top-level title field.
+- mediaId — Short, human-quotable permanent identifier: a four-character workspace code (Crockford base32, no I/L/O/U) plus a per-workspace running number, zero-padded to six digits and widening past 999999 — do not assume a fixed total length. Minted server-side on create and never reissued, including after archive or purge. Read-only: a value sent in a create or update body is ignored.
 - sourceSizeBytes — Byte length of the stored source object, as recorded when ingest completed. Omitted — never 0 — when no length was ever recorded for the current object key, e.g. an asset ingested through a finalize path that could not learn the size. A present value always describes the current objectKey.
 - packagedOutputStale — True when the packaged output (manifestUrls, packagedOutput) was produced from an EARLIER encode than the current renditions — set when a re-encode completes and no new package follows it. Omitted (never false) when the two agree. The manifests are left in place and keep playing the previous package; re-run packaging to resolve it, which clears this flag and repoints manifestUrls.
 - retention — Retention window for an archived asset (issue #1034). Present only while status is archived; absent on every other asset.
@@ -651,6 +652,7 @@ Response 200 (application/json)
   "createdAt": "string",
   "updatedAt": "string",
   "slug": "string",
+  "mediaId": "string",
   "description": "string",
   "reviewState": "draft",
   "deleteLock": {
@@ -673,10 +675,10 @@ Response 200 (application/json)
         "startedAt": "string"
       }
     ]
-  },
-  "parentId": "string"
+  }
 }
 Field notes- name — Canonical editorial title of the asset. Set on ingest via title (or the legacy name alias) and persisted to descriptive.title; this is the single documented location for title across GET, list, and search responses. There is no separate top-level title field.
+- mediaId — Short, human-quotable permanent identifier: a four-character workspace code (Crockford base32, no I/L/O/U) plus a per-workspace running number, zero-padded to six digits and widening past 999999 — do not assume a fixed total length. Minted server-side on create and never reissued, including after archive or purge. Read-only: a value sent in a create or update body is ignored.
 - sourceSizeBytes — Byte length of the stored source object, as recorded when ingest completed. Omitted — never 0 — when no length was ever recorded for the current object key, e.g. an asset ingested through a finalize path that could not learn the size. A present value always describes the current objectKey.
 - packagedOutputStale — True when the packaged output (manifestUrls, packagedOutput) was produced from an EARLIER encode than the current renditions — set when a re-encode completes and no new package follows it. Omitted (never false) when the two agree. The manifests are left in place and keep playing the previous package; re-run packaging to resolve it, which clears this flag and repoints manifestUrls.
 - retention — Retention window for an archived asset (issue #1034). Present only while status is archived; absent on every other asset.
@@ -708,6 +710,7 @@ Response 200 (application/json)
       "createdAt": "string",
       "updatedAt": "string",
       "slug": "string",
+      "mediaId": "string",
       "description": "string",
       "reviewState": "draft",
       "deleteLock": {
@@ -725,8 +728,7 @@ Response 200 (application/json)
           "thumbnails": null
         },
         "rehydrating": []
-      },
-      "parentId": "string"
+      }
     }
   ],
   "limit": 0,
@@ -789,6 +791,7 @@ Response 200 (application/json)
       "createdAt": "string",
       "updatedAt": "string",
       "slug": "string",
+      "mediaId": "string",
       "description": "string",
       "reviewState": "draft",
       "deleteLock": {
@@ -806,8 +809,7 @@ Response 200 (application/json)
           "thumbnails": null
         },
         "rehydrating": []
-      },
-      "parentId": "string"
+      }
     }
   ]
 }
@@ -836,6 +838,7 @@ Response 200 (application/json)
   "createdAt": "string",
   "updatedAt": "string",
   "slug": "string",
+  "mediaId": "string",
   "description": "string",
   "reviewState": "draft",
   "deleteLock": {
@@ -858,10 +861,10 @@ Response 200 (application/json)
         "startedAt": "string"
       }
     ]
-  },
-  "parentId": "string"
+  }
 }
 Field notes- name — Canonical editorial title of the asset. Set on ingest via title (or the legacy name alias) and persisted to descriptive.title; this is the single documented location for title across GET, list, and search responses. There is no separate top-level title field.
+- mediaId — Short, human-quotable permanent identifier: a four-character workspace code (Crockford base32, no I/L/O/U) plus a per-workspace running number, zero-padded to six digits and widening past 999999 — do not assume a fixed total length. Minted server-side on create and never reissued, including after archive or purge. Read-only: a value sent in a create or update body is ignored.
 - sourceSizeBytes — Byte length of the stored source object, as recorded when ingest completed. Omitted — never 0 — when no length was ever recorded for the current object key, e.g. an asset ingested through a finalize path that could not learn the size. A present value always describes the current objectKey.
 - packagedOutputStale — True when the packaged output (manifestUrls, packagedOutput) was produced from an EARLIER encode than the current renditions — set when a re-encode completes and no new package follows it. Omitted (never false) when the two agree. The manifests are left in place and keep playing the previous package; re-run packaging to resolve it, which clears this flag and repoints manifestUrls.
 - retention — Retention window for an archived asset (issue #1034). Present only while status is archived; absent on every other asset.
@@ -903,6 +906,7 @@ Response 200 (application/json)
   "createdAt": "string",
   "updatedAt": "string",
   "slug": "string",
+  "mediaId": "string",
   "description": "string",
   "reviewState": "draft",
   "deleteLock": {
@@ -925,10 +929,10 @@ Response 200 (application/json)
         "startedAt": "string"
       }
     ]
-  },
-  "parentId": "string"
+  }
 }
 Field notes- name — Canonical editorial title of the asset. Set on ingest via title (or the legacy name alias) and persisted to descriptive.title; this is the single documented location for title across GET, list, and search responses. There is no separate top-level title field.
+- mediaId — Short, human-quotable permanent identifier: a four-character workspace code (Crockford base32, no I/L/O/U) plus a per-workspace running number, zero-padded to six digits and widening past 999999 — do not assume a fixed total length. Minted server-side on create and never reissued, including after archive or purge. Read-only: a value sent in a create or update body is ignored.
 - sourceSizeBytes — Byte length of the stored source object, as recorded when ingest completed. Omitted — never 0 — when no length was ever recorded for the current object key, e.g. an asset ingested through a finalize path that could not learn the size. A present value always describes the current objectKey.
 - packagedOutputStale — True when the packaged output (manifestUrls, packagedOutput) was produced from an EARLIER encode than the current renditions — set when a re-encode completes and no new package follows it. Omitted (never false) when the two agree. The manifests are left in place and keep playing the previous package; re-run packaging to resolve it, which clears this flag and repoints manifestUrls.
 - retention — Retention window for an archived asset (issue #1034). Present only while status is archived; absent on every other asset.
@@ -1022,6 +1026,7 @@ Response 201 (application/json)
   "createdAt": "string",
   "updatedAt": "string",
   "slug": "string",
+  "mediaId": "string",
   "description": "string",
   "reviewState": "draft",
   "deleteLock": {
@@ -1044,10 +1049,10 @@ Response 201 (application/json)
         "startedAt": "string"
       }
     ]
-  },
-  "parentId": "string"
+  }
 }
 Field notes- name — Canonical editorial title of the asset. Set on ingest via title (or the legacy name alias) and persisted to descriptive.title; this is the single documented location for title across GET, list, and search responses. There is no separate top-level title field.
+- mediaId — Short, human-quotable permanent identifier: a four-character workspace code (Crockford base32, no I/L/O/U) plus a per-workspace running number, zero-padded to six digits and widening past 999999 — do not assume a fixed total length. Minted server-side on create and never reissued, including after archive or purge. Read-only: a value sent in a create or update body is ignored.
 - sourceSizeBytes — Byte length of the stored source object, as recorded when ingest completed. Omitted — never 0 — when no length was ever recorded for the current object key, e.g. an asset ingested through a finalize path that could not learn the size. A present value always describes the current objectKey.
 - packagedOutputStale — True when the packaged output (manifestUrls, packagedOutput) was produced from an EARLIER encode than the current renditions — set when a re-encode completes and no new package follows it. Omitted (never false) when the two agree. The manifests are left in place and keep playing the previous package; re-run packaging to resolve it, which clears this flag and repoints manifestUrls.
 - retention — Retention window for an archived asset (issue #1034). Present only while status is archived; absent on every other asset.
@@ -1378,6 +1383,7 @@ Response 201 (application/json)
   "createdAt": "string",
   "updatedAt": "string",
   "slug": "string",
+  "mediaId": "string",
   "description": "string",
   "reviewState": "draft",
   "deleteLock": {
@@ -1400,10 +1406,10 @@ Response 201 (application/json)
         "startedAt": "string"
       }
     ]
-  },
-  "parentId": "string"
+  }
 }
 Field notes- name — Canonical editorial title of the asset. Set on ingest via title (or the legacy name alias) and persisted to descriptive.title; this is the single documented location for title across GET, list, and search responses. There is no separate top-level title field.
+- mediaId — Short, human-quotable permanent identifier: a four-character workspace code (Crockford base32, no I/L/O/U) plus a per-workspace running number, zero-padded to six digits and widening past 999999 — do not assume a fixed total length. Minted server-side on create and never reissued, including after archive or purge. Read-only: a value sent in a create or update body is ignored.
 - sourceSizeBytes — Byte length of the stored source object, as recorded when ingest completed. Omitted — never 0 — when no length was ever recorded for the current object key, e.g. an asset ingested through a finalize path that could not learn the size. A present value always describes the current objectKey.
 - packagedOutputStale — True when the packaged output (manifestUrls, packagedOutput) was produced from an EARLIER encode than the current renditions — set when a re-encode completes and no new package follows it. Omitted (never false) when the two agree. The manifests are left in place and keep playing the previous package; re-run packaging to resolve it, which clears this flag and repoints manifestUrls.
 - retention — Retention window for an archived asset (issue #1034). Present only while status is archived; absent on every other asset.
@@ -1462,6 +1468,7 @@ Response 200 (application/json)
   "createdAt": "string",
   "updatedAt": "string",
   "slug": "string",
+  "mediaId": "string",
   "description": "string",
   "reviewState": "draft",
   "deleteLock": {
@@ -1484,10 +1491,10 @@ Response 200 (application/json)
         "startedAt": "string"
       }
     ]
-  },
-  "parentId": "string"
+  }
 }
 Field notes- name — Canonical editorial title of the asset. Set on ingest via title (or the legacy name alias) and persisted to descriptive.title; this is the single documented location for title across GET, list, and search responses. There is no separate top-level title field.
+- mediaId — Short, human-quotable permanent identifier: a four-character workspace code (Crockford base32, no I/L/O/U) plus a per-workspace running number, zero-padded to six digits and widening past 999999 — do not assume a fixed total length. Minted server-side on create and never reissued, including after archive or purge. Read-only: a value sent in a create or update body is ignored.
 - sourceSizeBytes — Byte length of the stored source object, as recorded when ingest completed. Omitted — never 0 — when no length was ever recorded for the current object key, e.g. an asset ingested through a finalize path that could not learn the size. A present value always describes the current objectKey.
 - packagedOutputStale — True when the packaged output (manifestUrls, packagedOutput) was produced from an EARLIER encode than the current renditions — set when a re-encode completes and no new package follows it. Omitted (never false) when the two agree. The manifests are left in place and keep playing the previous package; re-run packaging to resolve it, which clears this flag and repoints manifestUrls.
 - retention — Retention window for an archived asset (issue #1034). Present only while status is archived; absent on every other asset.
@@ -1588,6 +1595,7 @@ Response 200 (application/json)
   "createdAt": "string",
   "updatedAt": "string",
   "slug": "string",
+  "mediaId": "string",
   "description": "string",
   "reviewState": "draft",
   "deleteLock": {
@@ -1610,10 +1618,10 @@ Response 200 (application/json)
         "startedAt": "string"
       }
     ]
-  },
-  "parentId": "string"
+  }
 }
 Field notes- name — Canonical editorial title of the asset. Set on ingest via title (or the legacy name alias) and persisted to descriptive.title; this is the single documented location for title across GET, list, and search responses. There is no separate top-level title field.
+- mediaId — Short, human-quotable permanent identifier: a four-character workspace code (Crockford base32, no I/L/O/U) plus a per-workspace running number, zero-padded to six digits and widening past 999999 — do not assume a fixed total length. Minted server-side on create and never reissued, including after archive or purge. Read-only: a value sent in a create or update body is ignored.
 - sourceSizeBytes — Byte length of the stored source object, as recorded when ingest completed. Omitted — never 0 — when no length was ever recorded for the current object key, e.g. an asset ingested through a finalize path that could not learn the size. A present value always describes the current objectKey.
 - packagedOutputStale — True when the packaged output (manifestUrls, packagedOutput) was produced from an EARLIER encode than the current renditions — set when a re-encode completes and no new package follows it. Omitted (never false) when the two agree. The manifests are left in place and keep playing the previous package; re-run packaging to resolve it, which clears this flag and repoints manifestUrls.
 - retention — Retention window for an archived asset (issue #1034). Present only while status is archived; absent on every other asset.
@@ -1640,6 +1648,7 @@ Response 200 (application/json)
   "createdAt": "string",
   "updatedAt": "string",
   "slug": "string",
+  "mediaId": "string",
   "description": "string",
   "reviewState": "draft",
   "deleteLock": {
@@ -1662,10 +1671,10 @@ Response 200 (application/json)
         "startedAt": "string"
       }
     ]
-  },
-  "parentId": "string"
+  }
 }
 Field notes- name — Canonical editorial title of the asset. Set on ingest via title (or the legacy name alias) and persisted to descriptive.title; this is the single documented location for title across GET, list, and search responses. There is no separate top-level title field.
+- mediaId — Short, human-quotable permanent identifier: a four-character workspace code (Crockford base32, no I/L/O/U) plus a per-workspace running number, zero-padded to six digits and widening past 999999 — do not assume a fixed total length. Minted server-side on create and never reissued, including after archive or purge. Read-only: a value sent in a create or update body is ignored.
 - sourceSizeBytes — Byte length of the stored source object, as recorded when ingest completed. Omitted — never 0 — when no length was ever recorded for the current object key, e.g. an asset ingested through a finalize path that could not learn the size. A present value always describes the current objectKey.
 - packagedOutputStale — True when the packaged output (manifestUrls, packagedOutput) was produced from an EARLIER encode than the current renditions — set when a re-encode completes and no new package follows it. Omitted (never false) when the two agree. The manifests are left in place and keep playing the previous package; re-run packaging to resolve it, which clears this flag and repoints manifestUrls.
 - retention — Retention window for an archived asset (issue #1034). Present only while status is archived; absent on every other asset.
@@ -1698,6 +1707,7 @@ Response 200 (application/json)
   "createdAt": "string",
   "updatedAt": "string",
   "slug": "string",
+  "mediaId": "string",
   "description": "string",
   "reviewState": "draft",
   "deleteLock": {
@@ -1720,10 +1730,10 @@ Response 200 (application/json)
         "startedAt": "string"
       }
     ]
-  },
-  "parentId": "string"
+  }
 }
 Field notes- name — Canonical editorial title of the asset. Set on ingest via title (or the legacy name alias) and persisted to descriptive.title; this is the single documented location for title across GET, list, and search responses. There is no separate top-level title field.
+- mediaId — Short, human-quotable permanent identifier: a four-character workspace code (Crockford base32, no I/L/O/U) plus a per-workspace running number, zero-padded to six digits and widening past 999999 — do not assume a fixed total length. Minted server-side on create and never reissued, including after archive or purge. Read-only: a value sent in a create or update body is ignored.
 - sourceSizeBytes — Byte length of the stored source object, as recorded when ingest completed. Omitted — never 0 — when no length was ever recorded for the current object key, e.g. an asset ingested through a finalize path that could not learn the size. A present value always describes the current objectKey.
 - packagedOutputStale — True when the packaged output (manifestUrls, packagedOutput) was produced from an EARLIER encode than the current renditions — set when a re-encode completes and no new package follows it. Omitted (never false) when the two agree. The manifests are left in place and keep playing the previous package; re-run packaging to resolve it, which clears this flag and repoints manifestUrls.
 - retention — Retention window for an archived asset (issue #1034). Present only while status is archived; absent on every other asset.
@@ -1909,6 +1919,7 @@ Response 200 (application/json)
   "createdAt": "string",
   "updatedAt": "string",
   "slug": "string",
+  "mediaId": "string",
   "description": "string",
   "reviewState": "draft",
   "deleteLock": {
@@ -1931,10 +1942,10 @@ Response 200 (application/json)
         "startedAt": "string"
       }
     ]
-  },
-  "parentId": "string"
+  }
 }
 Field notes- name — Canonical editorial title of the asset. Set on ingest via title (or the legacy name alias) and persisted to descriptive.title; this is the single documented location for title across GET, list, and search responses. There is no separate top-level title field.
+- mediaId — Short, human-quotable permanent identifier: a four-character workspace code (Crockford base32, no I/L/O/U) plus a per-workspace running number, zero-padded to six digits and widening past 999999 — do not assume a fixed total length. Minted server-side on create and never reissued, including after archive or purge. Read-only: a value sent in a create or update body is ignored.
 - sourceSizeBytes — Byte length of the stored source object, as recorded when ingest completed. Omitted — never 0 — when no length was ever recorded for the current object key, e.g. an asset ingested through a finalize path that could not learn the size. A present value always describes the current objectKey.
 - packagedOutputStale — True when the packaged output (manifestUrls, packagedOutput) was produced from an EARLIER encode than the current renditions — set when a re-encode completes and no new package follows it. Omitted (never false) when the two agree. The manifests are left in place and keep playing the previous package; re-run packaging to resolve it, which clears this flag and repoints manifestUrls.
 - retention — Retention window for an archived asset (issue #1034). Present only while status is archived; absent on every other asset.
@@ -1987,6 +1998,7 @@ Response 200 (application/json)
   "createdAt": "string",
   "updatedAt": "string",
   "slug": "string",
+  "mediaId": "string",
   "description": "string",
   "reviewState": "draft",
   "deleteLock": {
@@ -2009,10 +2021,10 @@ Response 200 (application/json)
         "startedAt": "string"
       }
     ]
-  },
-  "parentId": "string"
+  }
 }
 Field notes- name — Canonical editorial title of the asset. Set on ingest via title (or the legacy name alias) and persisted to descriptive.title; this is the single documented location for title across GET, list, and search responses. There is no separate top-level title field.
+- mediaId — Short, human-quotable permanent identifier: a four-character workspace code (Crockford base32, no I/L/O/U) plus a per-workspace running number, zero-padded to six digits and widening past 999999 — do not assume a fixed total length. Minted server-side on create and never reissued, including after archive or purge. Read-only: a value sent in a create or update body is ignored.
 - sourceSizeBytes — Byte length of the stored source object, as recorded when ingest completed. Omitted — never 0 — when no length was ever recorded for the current object key, e.g. an asset ingested through a finalize path that could not learn the size. A present value always describes the current objectKey.
 - packagedOutputStale — True when the packaged output (manifestUrls, packagedOutput) was produced from an EARLIER encode than the current renditions — set when a re-encode completes and no new package follows it. Omitted (never false) when the two agree. The manifests are left in place and keep playing the previous package; re-run packaging to resolve it, which clears this flag and repoints manifestUrls.
 - retention — Retention window for an archived asset (issue #1034). Present only while status is archived; absent on every other asset.
@@ -2137,6 +2149,7 @@ Response 200 (application/json)
   "createdAt": "string",
   "updatedAt": "string",
   "slug": "string",
+  "mediaId": "string",
   "description": "string",
   "reviewState": "draft",
   "deleteLock": {
@@ -2159,10 +2172,10 @@ Response 200 (application/json)
         "startedAt": "string"
       }
     ]
-  },
-  "parentId": "string"
+  }
 }
 Field notes- name — Canonical editorial title of the asset. Set on ingest via title (or the legacy name alias) and persisted to descriptive.title; this is the single documented location for title across GET, list, and search responses. There is no separate top-level title field.
+- mediaId — Short, human-quotable permanent identifier: a four-character workspace code (Crockford base32, no I/L/O/U) plus a per-workspace running number, zero-padded to six digits and widening past 999999 — do not assume a fixed total length. Minted server-side on create and never reissued, including after archive or purge. Read-only: a value sent in a create or update body is ignored.
 - sourceSizeBytes — Byte length of the stored source object, as recorded when ingest completed. Omitted — never 0 — when no length was ever recorded for the current object key, e.g. an asset ingested through a finalize path that could not learn the size. A present value always describes the current objectKey.
 - packagedOutputStale — True when the packaged output (manifestUrls, packagedOutput) was produced from an EARLIER encode than the current renditions — set when a re-encode completes and no new package follows it. Omitted (never false) when the two agree. The manifests are left in place and keep playing the previous package; re-run packaging to resolve it, which clears this flag and repoints manifestUrls.
 - retention — Retention window for an archived asset (issue #1034). Present only while status is archived; absent on every other asset.
@@ -2192,6 +2205,7 @@ Response 200 (application/json)
   "createdAt": "string",
   "updatedAt": "string",
   "slug": "string",
+  "mediaId": "string",
   "description": "string",
   "reviewState": "draft",
   "deleteLock": {
@@ -2214,10 +2228,10 @@ Response 200 (application/json)
         "startedAt": "string"
       }
     ]
-  },
-  "parentId": "string"
+  }
 }
 Field notes- name — Canonical editorial title of the asset. Set on ingest via title (or the legacy name alias) and persisted to descriptive.title; this is the single documented location for title across GET, list, and search responses. There is no separate top-level title field.
+- mediaId — Short, human-quotable permanent identifier: a four-character workspace code (Crockford base32, no I/L/O/U) plus a per-workspace running number, zero-padded to six digits and widening past 999999 — do not assume a fixed total length. Minted server-side on create and never reissued, including after archive or purge. Read-only: a value sent in a create or update body is ignored.
 - sourceSizeBytes — Byte length of the stored source object, as recorded when ingest completed. Omitted — never 0 — when no length was ever recorded for the current object key, e.g. an asset ingested through a finalize path that could not learn the size. A present value always describes the current objectKey.
 - packagedOutputStale — True when the packaged output (manifestUrls, packagedOutput) was produced from an EARLIER encode than the current renditions — set when a re-encode completes and no new package follows it. Omitted (never false) when the two agree. The manifests are left in place and keep playing the previous package; re-run packaging to resolve it, which clears this flag and repoints manifestUrls.
 - retention — Retention window for an archived asset (issue #1034). Present only while status is archived; absent on every other asset.
@@ -2445,6 +2459,7 @@ Response 200 (application/json)
       "createdAt": "string",
       "updatedAt": "string",
       "slug": "string",
+      "mediaId": "string",
       "description": "string",
       "reviewState": "draft",
       "deleteLock": {
@@ -2462,8 +2477,7 @@ Response 200 (application/json)
           "thumbnails": null
         },
         "rehydrating": []
-      },
-      "parentId": "string"
+      }
     }
   ],
   "versionGroupId": "string"

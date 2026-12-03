@@ -58,6 +58,12 @@ export const AssetTombstoneSchema = z.object({
   versionOfAssetId: z.string().nullable().optional(),
   sourceMethod: z.string().optional(),
   originUri: z.string().optional(),
+  // Media ID of the purged asset (ADR-028 §6.5 / §6.9, issue #1366). Retained so
+  // a retired identifier stays inspectable and is provably never re-minted — the
+  // running-number counter is monotonic and lives in its own document, which no
+  // archive or purge path touches. Additive and optional, like the other
+  // retained-lineage fields.
+  mediaId: z.string().optional(),
   // Original creation timestamp of the asset (ISO 8601).
   createdAt: z.string(),
   // When the asset entered the terminal `archived` state (ISO 8601). Derived
@@ -122,6 +128,16 @@ export function toTombstoneDocument(
     purgedAt,
     statusHistory: truncated.map((t) => ({ at: t.at, from: t.from, to: t.to }))
   };
+  // Media ID (ADR-028 §6.5, issue #1366). Attached only when the asset actually
+  // carries one, so an asset created before #1366 (or in a pre-backfill state)
+  // produces a tombstone with NO `mediaId` key at all rather than an explicit
+  // `undefined` — the same "only when present" rule
+  // `administrative.externalIdentifiers` / `.stackName` follow in
+  // asset-document.ts, and the reason the retained-key set of a Media-ID-less
+  // asset is unchanged by this feature.
+  if (asset.mediaId) {
+    tombstone.mediaId = asset.mediaId;
+  }
   return tombstone;
 }
 

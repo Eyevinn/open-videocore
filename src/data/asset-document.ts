@@ -464,7 +464,15 @@ export const AssetDocumentSchema = z.object({
     // before #1097 (field absent) still deserialize; no schemaVersion bump is
     // required, all v1 documents remain valid, and an absent value keeps the
     // previous first-listed-stack resolution.
-    stackName: z.string().optional()
+    stackName: z.string().optional(),
+    // Media ID (ADR-028 D7, issue #1366): the short, human-quotable permanent
+    // identifier `<CODE>-<NUMBER>`, minted by the repository on create. SYSTEM-OWNED
+    // provenance, so it sits here beside `externalIdentifiers` and `stackName` and
+    // NOT under user-writable `descriptive` where `slug` lives — a caller must not
+    // be able to change it through the editorial patch path. Optional so documents
+    // written before #1366 (field absent) still deserialize; no schemaVersion bump
+    // is required and all v1 documents remain valid.
+    mediaId: z.string().optional()
   }),
 
   structural: z
@@ -701,6 +709,12 @@ export function toAssetDocument(
   // round-trip with the field absent — the documented legacy case.
   if (asset.stackName) {
     doc.administrative.stackName = asset.stackName;
+  }
+  // Media ID (issue #1366). Only persisted when the asset actually carries one,
+  // so pre-#1366 assets round-trip with the field absent (back-compat), mirroring
+  // the externalIdentifiers / stackName pattern above.
+  if (asset.mediaId) {
+    doc.administrative.mediaId = asset.mediaId;
   }
   if (asset.objectKey) {
     doc.administrative.storage = {
@@ -1051,6 +1065,9 @@ export function fromAssetDocument(doc: AssetDocument): Asset {
     // Durable stack identity (issue #1097). Absent on pre-#1097 documents, which
     // read back as undefined and keep the first-listed-stack behaviour.
     stackName: doc.administrative.stackName,
+    // Media ID (issue #1366). Absent on pre-#1366 documents, which read back as
+    // undefined — the documented legacy case until the backfill runs.
+    mediaId: doc.administrative.mediaId,
     createdAt: doc.administrative.createdAt,
     updatedAt: doc.administrative.updatedAt
   };

@@ -68,6 +68,7 @@ import {
   toTombstoneDocument
 } from './asset-tombstone.js';
 import { updateWithRetry, type StoredDoc, type StackCouch } from './couchdb.js';
+import { mintMediaId } from './media-id.js';
 import { currentDocumentStackName } from '../services/request-stack-context.js';
 
 const RESOURCE_TYPE = 'asset';
@@ -98,10 +99,17 @@ export class CouchAssetRepository implements AssetRepository {
       (s) => this.slugTaken(couch, s),
       input.slug
     );
+    // Media ID (ADR-028 §6.4, issue #1366): resolve the workspace code (one
+    // memoised `get` in steady state) and allocate the running number BEFORE the
+    // asset `put`, so a failed write wastes a number rather than producing an
+    // asset with no Media ID. Gaps are in-contract; reuse is not. Never taken
+    // from `input` — CreateAssetInput has no `mediaId` field.
+    const mediaId = await mintMediaId(couch);
     const asset: Asset = {
       id: localId,
       name: input.name,
       slug,
+      mediaId,
       description: input.description,
       status: 'uploading',
       parentId: input.parentId,
@@ -853,7 +861,12 @@ function toDoc(asset: Asset): Record<string, unknown> {
     // Top-level mirror of descriptive.slug (issue #131) so the workspace-scoped
     // uniqueness check is a simple, indexable Mango selector. Omitted for
     // legacy/slug-less assets.
-    ...(asset.slug ? { slug: asset.slug } : {})
+    ...(asset.slug ? { slug: asset.slug } : {}),
+    // Top-level mirror of administrative.mediaId (ADR-028 D7, issue #1366) so the
+    // by-media-id lookup and the exact-match search filter are simple, indexable
+    // Mango selectors. Conditional, so a document with no Media ID carries no key
+    // (filtering on the mirror therefore cannot see un-backfilled assets).
+    ...(asset.mediaId ? { mediaId: asset.mediaId } : {})
   };
 }
 
