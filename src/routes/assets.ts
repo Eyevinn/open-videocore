@@ -4211,7 +4211,17 @@ export const assetsRouter: FastifyPluginAsync<AssetsRouterOptions> = async (fast
     '/',
     { schema: { body: createSchema, response: { 201: assetSchema } } },
     async (request, reply) => {
-      const asset = await repo.create(request.body);
+      // Per-tag provenance (issue #1360). Creation-time tags are NEW on the
+      // asset by definition, so they record the acting principal and the write
+      // time — the same actor POST /:id/tags and PATCH /:id record. The field is
+      // added ONLY when `tags` is present, so a create without tags produces a
+      // byte-identical document to before. CONTRACT: `CreateAssetInput.tagsAddedBy`
+      // (`string | null | undefined`), src/data/asset-repo.ts:872.
+      const asset = await repo.create(
+        request.body.tags !== undefined
+          ? { ...request.body, tagsAddedBy: tagActorFrom(request.principal) }
+          : request.body
+      );
       // Audit: asset created (issue #564). One entry, targetId = new asset id.
       emitAudit(
         audit,
@@ -4293,10 +4303,17 @@ export const assetsRouter: FastifyPluginAsync<AssetsRouterOptions> = async (fast
         const extFallbackName =
           decodeURIComponent(source.objectKey.split('/').filter(Boolean).pop() ?? '') ||
           source.bucket;
+        // Per-tag provenance (issue #1360). DECISION: this ingest-by-URL branch
+        // is a normal authenticated operator request — the tags come from the
+        // request body, not from a background worker — so it records the SAME
+        // actor as POST / and POST /:id/tags rather than leaving `addedBy: null`.
+        // Added only when `tags` was supplied, so a tagless ingest is unchanged.
+        // CONTRACT: `CreateAssetInput.tagsAddedBy`, src/data/asset-repo.ts:872.
         const extAsset = await repo.create({
           name: title ?? name ?? extFallbackName,
           description,
-          tags
+          tags,
+          ...(tags !== undefined ? { tagsAddedBy: tagActorFrom(request.principal) } : {})
         });
         // Audit: asset created (issue #999, instrumentation convention of #564).
         // Same shape as POST / (assets.ts:2762-2772) — one entry, targetId = the
@@ -4392,10 +4409,16 @@ export const assetsRouter: FastifyPluginAsync<AssetsRouterOptions> = async (fast
       // legacy `name` alias becomes `descriptive.title`; `tags` becomes
       // `descriptive.tags` — the repository normalizes tags identically to
       // POST /:id/tags, so a later GET returns the submitted values verbatim.
+      // Per-tag provenance (issue #1360). DECISION: same as the external-backend
+      // branch above — an operator-initiated pull with body-supplied tags records
+      // the acting principal, so provenance does not depend on which ingest
+      // branch served the request. CONTRACT: `CreateAssetInput.tagsAddedBy`,
+      // src/data/asset-repo.ts:872.
       const asset = await repo.create({
         name: title ?? name ?? fallbackName,
         description,
-        tags
+        tags,
+        ...(tags !== undefined ? { tagsAddedBy: tagActorFrom(request.principal) } : {})
       });
       // Audit: asset created (issue #999). Identical shape + placement to the
       // external-backend branch above and to POST / (assets.ts:2762-2772), so an

@@ -209,6 +209,72 @@ describe('InMemoryAssetRepository tag provenance', () => {
     const renamed = await repo.update(asset.id, { name: 'clip-2' });
     expect(renamed?.tagProvenance?.news).toEqual(before);
   });
+
+  // A tag is any non-empty string up to 128 chars (CONTRACT: `tagSchema` =
+  // `z.string().min(1).max(128)`, src/routes/assets.ts:509), so these four
+  // `Object.prototype` member names are VALID tags. Adding one to an asset that
+  // already carries provenance must store a real entry, not whatever the
+  // prototype chain resolves to.
+  for (const hostile of ['constructor', 'toString', 'valueOf', 'hasOwnProperty', '__proto__']) {
+    it(`stamps a tag named \`${hostile}\` on an asset that already carries provenance`, async () => {
+      const repo = new InMemoryAssetRepository();
+      const asset = await repo.create({ name: 'clip', tags: ['news'], tagsAddedBy: 'operator' });
+      const newsEntry = asset.tagProvenance?.news;
+      const merged = normalizeTags([...(asset.tags ?? []), hostile]);
+      const updated = await repo.update(asset.id, { tags: merged, tagsAddedBy: 'operator' });
+      expect(updated?.tags).toEqual(['news', hostile]);
+      // The pre-existing tag is untouched...
+      expect(updated?.tagProvenance?.news).toEqual(newsEntry);
+      // ...and the hostile tag gets a real, own entry with both members set.
+      const entry = tagProvenanceFor(updated!)[hostile];
+      expect(entry.addedBy).toBe('operator');
+      expect(entry.addedAt).toMatch(ISO);
+      // Nothing leaked in from the prototype: exactly the two member tags.
+      expect(Object.keys(tagProvenanceFor(updated!)).sort()).toEqual(['news', hostile].sort());
+    });
+
+    it(`keeps a tag named \`${hostile}\` idempotent on re-add`, async () => {
+      const repo = new InMemoryAssetRepository();
+      const asset = await repo.create({
+        name: 'clip',
+        tags: ['news', hostile],
+        tagsAddedBy: 'first-actor'
+      });
+      const firstEntry = tagProvenanceFor(asset)[hostile];
+      expect(firstEntry.addedBy).toBe('first-actor');
+      const again = await repo.update(asset.id, {
+        tags: ['news', hostile],
+        tagsAddedBy: 'second-actor'
+      });
+      expect(tagProvenanceFor(again!)[hostile]).toEqual(firstEntry);
+    });
+  }
+
+  it('does not invent provenance for a prototype-member tag on a legacy asset', async () => {
+    const repo = new InMemoryAssetRepository();
+    // Legacy shape: tags present, no provenance at all (pre-#1360 asset).
+    const asset = await repo.create({ name: 'clip', tags: ['constructor', 'toString'] });
+    const legacy: Asset = { ...asset, tagProvenance: undefined };
+    expect(tagProvenanceFor(legacy)).toEqual({
+      constructor: { addedBy: null, addedAt: null },
+      toString: { addedBy: null, addedAt: null }
+    });
+  });
+
+  it('never writes a prototype-derived entry that AssetDocumentSchema would reject', async () => {
+    const repo = new InMemoryAssetRepository();
+    const asset = await repo.create({ name: 'clip', tags: ['news'], tagsAddedBy: 'operator' });
+    const updated = await repo.update(asset.id, {
+      tags: ['news', 'constructor', 'toString', 'valueOf', '__proto__'],
+      tagsAddedBy: 'operator'
+    });
+    // `TagProvenanceSchema` members are `z.string().nullable()` and NOT optional
+    // (CONTRACT: src/data/asset-document.ts:384), so a `{ addedBy: undefined,
+    // addedAt: undefined }` entry — what an unguarded prototype lookup produces
+    // — would fail this parse on the CouchDB tier's `toDoc()`.
+    const parsed = AssetDocumentSchema.safeParse(toAssetDocument(updated!));
+    expect(parsed.success).toBe(true);
+  });
 });
 
 describe('tag provenance persistence (backward compatible)', () => {

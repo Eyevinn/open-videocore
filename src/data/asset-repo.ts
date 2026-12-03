@@ -1628,6 +1628,29 @@ export type TagProvenance = {
   addedAt: string | null;
 };
 
+// Own-property read of a provenance map (issue #1360 hardening).
+//
+// A stored provenance map arrives either as a literal built in-process or as a
+// `JSON.parse`d CouchDB document body, so it carries `Object.prototype`, while
+// the key is an unvalidated caller-supplied tag (CONTRACT: `tagSchema` =
+// `z.string().min(1).max(128)`, src/routes/assets.ts:509). A plain `map[tag]`
+// therefore resolves tags named `constructor`, `toString`, `valueOf` or
+// `hasOwnProperty` to the truthy INHERITED member, which would be carried over
+// as `{ addedBy: undefined, addedAt: undefined }` — a shape
+// `TagProvenanceSchema` rejects (`addedBy`/`addedAt` are `z.string().nullable()`,
+// NOT optional — CONTRACT: src/data/asset-document.ts:384), failing the write on
+// the CouchDB tier at `AssetDocumentSchema.parse` (src/data/couch-asset-repo.ts).
+// Gate every lookup on own-property, the pattern already used by
+// `projectDrmStackConfig` (src/drm/drm-config.ts:500).
+function ownProvenanceEntry(
+  provenance: Readonly<Record<string, TagProvenance>> | undefined,
+  tag: string
+): TagProvenance | undefined {
+  if (provenance === undefined || provenance === null) return undefined;
+  if (!Object.prototype.hasOwnProperty.call(provenance, tag)) return undefined;
+  return provenance[tag];
+}
+
 // Recompute the provenance map for a new tag list, given the previous list and
 // its provenance. PURE (no I/O, no mutation of the inputs) so both repository
 // tiers can reuse it and the CouchDB tier can safely re-run it inside
@@ -1653,9 +1676,15 @@ export function applyTagProvenance(
   now: string
 ): Record<string, TagProvenance> | undefined {
   const previous = new Set(existingTags);
-  const next: Record<string, TagProvenance> = {};
+  // Null-prototype result map: a tag is ANY caller-supplied string (CONTRACT:
+  // `tagSchema` = `z.string().min(1).max(128)`, src/routes/assets.ts:509), so it
+  // may be `__proto__`. On a `{}` map `next['__proto__'] = ...` hits the
+  // inherited setter and silently drops the entry instead of recording it; with
+  // a null prototype it becomes an ordinary own key that survives
+  // `JSON.stringify`/`JSON.parse` round-tripping through CouchDB.
+  const next: Record<string, TagProvenance> = Object.create(null) as Record<string, TagProvenance>;
   for (const tag of nextTags) {
-    const carried = existingProvenance?.[tag];
+    const carried = ownProvenanceEntry(existingProvenance, tag);
     if (carried) {
       // Idempotent: an already-provenanced tag keeps its original actor + time.
       next[tag] = { addedBy: carried.addedBy, addedAt: carried.addedAt };
@@ -1679,9 +1708,12 @@ export function applyTagProvenance(
 export function tagProvenanceFor(
   asset: Pick<Asset, 'tags' | 'tagProvenance'>
 ): Record<string, TagProvenance> {
-  const out: Record<string, TagProvenance> = {};
+  // Null-prototype for the same reason as `applyTagProvenance`: a tag named
+  // `__proto__` must read back as an own key rather than reassigning this map's
+  // prototype (which would drop the entry and contradict `tags`).
+  const out: Record<string, TagProvenance> = Object.create(null) as Record<string, TagProvenance>;
   for (const tag of asset.tags ?? []) {
-    const entry = asset.tagProvenance?.[tag];
+    const entry = ownProvenanceEntry(asset.tagProvenance, tag);
     out[tag] = entry
       ? { addedBy: entry.addedBy, addedAt: entry.addedAt }
       : { addedBy: null, addedAt: null };

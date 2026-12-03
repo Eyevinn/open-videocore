@@ -155,4 +155,83 @@ describe('tag provenance via the tag routes', () => {
     expect(tagProvenanceFor(stored!)).toEqual(before);
     await app.close();
   });
+
+  // Creation path (CONTRACT: `POST /` body `createSchema` with `tags: tagsSchema`,
+  // src/routes/assets.ts; `CreateAssetInput.tagsAddedBy`, src/data/asset-repo.ts:872).
+  // Acceptance bullet of #1360: "Adding a tag that is new on the asset records
+  // the actor and the time" — a tag supplied at creation is new by definition.
+  it('records the acting principal for tags supplied on POST /api/v1/assets', async () => {
+    const repo = new InMemoryAssetRepository();
+    const app = await buildApp(repo);
+
+    const res = await app.inject({
+      method: 'POST',
+      url: '/api/v1/assets',
+      payload: { name: 'clip', tags: ['news', 'sport'] }
+    });
+    expect(res.statusCode).toBe(201);
+    const created = res.json() as { id: string };
+
+    const stored = await repo.get(created.id);
+    expect(stored?.tags).toEqual(['news', 'sport']);
+    const provenance = tagProvenanceFor(stored!);
+    expect(provenance.news.addedBy).toBe(OPERATOR_PRINCIPAL.kind);
+    expect(provenance.news.addedAt).toMatch(ISO);
+    expect(provenance.sport.addedBy).toBe(OPERATOR_PRINCIPAL.kind);
+    expect(provenance.sport.addedAt).toMatch(ISO);
+    await app.close();
+  });
+
+  it('leaves provenance absent when POST /api/v1/assets carries no tags', async () => {
+    const repo = new InMemoryAssetRepository();
+    const app = await buildApp(repo);
+
+    const res = await app.inject({
+      method: 'POST',
+      url: '/api/v1/assets',
+      payload: { name: 'clip' }
+    });
+    expect(res.statusCode).toBe(201);
+    const created = res.json() as { id: string };
+
+    const stored = await repo.get(created.id);
+    expect(stored?.tagProvenance).toBeUndefined();
+    await app.close();
+  });
+
+  // A tag may be any non-empty bounded string (CONTRACT: `tagSchema` =
+  // `z.string().min(1).max(128)`, src/routes/assets.ts:509), so prototype member
+  // names must round-trip through the route without 500ing or losing the entry.
+  for (const hostile of ['constructor', 'toString', 'valueOf', 'hasOwnProperty', '__proto__']) {
+    it(`accepts a tag named \`${hostile}\` on an asset that already carries provenance`, async () => {
+      const repo = new InMemoryAssetRepository();
+      const app = await buildApp(repo);
+      const asset = await repo.create({ name: 'clip' });
+
+      // First write gives the asset real provenance, which is the precondition
+      // that made the unguarded prototype lookup reachable.
+      const first = await app.inject({
+        method: 'POST',
+        url: `/api/v1/assets/${asset.id}/tags`,
+        payload: { tags: ['news'] }
+      });
+      expect(first.statusCode).toBe(200);
+      const newsBefore = tagProvenanceFor((await repo.get(asset.id))!).news;
+
+      const res = await app.inject({
+        method: 'POST',
+        url: `/api/v1/assets/${asset.id}/tags`,
+        payload: { tags: [hostile] }
+      });
+      expect(res.statusCode).toBe(200);
+
+      const stored = await repo.get(asset.id);
+      expect(stored?.tags).toEqual(['news', hostile]);
+      const after = tagProvenanceFor(stored!);
+      expect(after.news).toEqual(newsBefore);
+      expect(after[hostile].addedBy).toBe(OPERATOR_PRINCIPAL.kind);
+      expect(after[hostile].addedAt).toMatch(ISO);
+      await app.close();
+    });
+  }
 });
