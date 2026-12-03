@@ -91,6 +91,7 @@ import { WorkspaceAccessError } from '../data/guard.js';
 import { externalIdUniquenessEnforced } from '../data/external-id-uniqueness.js';
 import { resourceAuthorizationPreHandler } from '../auth/authorize.js';
 import { authGate } from '../auth/middleware.js';
+import type { ResolvedPrincipal } from '../auth/principal.js';
 import { DEPLOYMENT_CONTEXT } from '../auth/workspace.js';
 import { InMemoryJobRepository, type JobRepository } from '../data/job-repo.js';
 import { emitAudit, originActor, type AuditEmitter } from '../data/audit-emit.js';
@@ -507,6 +508,23 @@ const metadataSchema = z.record(z.unknown());
 // repository deduplicates the list (first-seen order preserved).
 const tagSchema = z.string().min(1).max(128);
 const tagsSchema = z.array(tagSchema).max(128);
+
+// Acting principal recorded as a tag's `addedBy` (issue #1360).
+//
+// CONTRACT: `ResolvedPrincipal` / `OperatorPrincipal` in src/auth/principal.ts.
+// Per ADR-018 decision 1 and the #551 spike there is NO downstream per-request
+// user identity — every authenticated caller is the single deployment-wide
+// operator principal — so the honest actor string is that principal's `kind`
+// ('operator'). We deliberately do NOT fabricate a user id, and we do NOT
+// record the role: the role is an authorisation attribute of the request, not
+// an identity, and it can differ between two writes by the same principal.
+//
+// Returns null when no principal is resolvable on the path (e.g. an internal
+// write, or an app assembled without the principal hook), which stores
+// `addedBy: null` — the same "unknown actor" value a pre-#1360 tag reads as.
+function tagActorFrom(principal: ResolvedPrincipal | undefined): string | null {
+  return principal ? principal.principal.kind : null;
+}
 
 const createSchema = z.object({
   name: z.string().min(1).max(256),
@@ -4193,7 +4211,17 @@ export const assetsRouter: FastifyPluginAsync<AssetsRouterOptions> = async (fast
     '/',
     { schema: { body: createSchema, response: { 201: assetSchema } } },
     async (request, reply) => {
-      const asset = await repo.create(request.body);
+      // Per-tag provenance (issue #1360). Creation-time tags are NEW on the
+      // asset by definition, so they record the acting principal and the write
+      // time — the same actor POST /:id/tags and PATCH /:id record. The field is
+      // added ONLY when `tags` is present, so a create without tags produces a
+      // byte-identical document to before. CONTRACT: `CreateAssetInput.tagsAddedBy`
+      // (`string | null | undefined`), src/data/asset-repo.ts:872.
+      const asset = await repo.create(
+        request.body.tags !== undefined
+          ? { ...request.body, tagsAddedBy: tagActorFrom(request.principal) }
+          : request.body
+      );
       // Audit: asset created (issue #564). One entry, targetId = new asset id.
       emitAudit(
         audit,
@@ -4275,10 +4303,17 @@ export const assetsRouter: FastifyPluginAsync<AssetsRouterOptions> = async (fast
         const extFallbackName =
           decodeURIComponent(source.objectKey.split('/').filter(Boolean).pop() ?? '') ||
           source.bucket;
+        // Per-tag provenance (issue #1360). DECISION: this ingest-by-URL branch
+        // is a normal authenticated operator request — the tags come from the
+        // request body, not from a background worker — so it records the SAME
+        // actor as POST / and POST /:id/tags rather than leaving `addedBy: null`.
+        // Added only when `tags` was supplied, so a tagless ingest is unchanged.
+        // CONTRACT: `CreateAssetInput.tagsAddedBy`, src/data/asset-repo.ts:872.
         const extAsset = await repo.create({
           name: title ?? name ?? extFallbackName,
           description,
-          tags
+          tags,
+          ...(tags !== undefined ? { tagsAddedBy: tagActorFrom(request.principal) } : {})
         });
         // Audit: asset created (issue #999, instrumentation convention of #564).
         // Same shape as POST / (assets.ts:2762-2772) — one entry, targetId = the
@@ -4374,10 +4409,16 @@ export const assetsRouter: FastifyPluginAsync<AssetsRouterOptions> = async (fast
       // legacy `name` alias becomes `descriptive.title`; `tags` becomes
       // `descriptive.tags` — the repository normalizes tags identically to
       // POST /:id/tags, so a later GET returns the submitted values verbatim.
+      // Per-tag provenance (issue #1360). DECISION: same as the external-backend
+      // branch above — an operator-initiated pull with body-supplied tags records
+      // the acting principal, so provenance does not depend on which ingest
+      // branch served the request. CONTRACT: `CreateAssetInput.tagsAddedBy`,
+      // src/data/asset-repo.ts:872.
       const asset = await repo.create({
         name: title ?? name ?? fallbackName,
         description,
-        tags
+        tags,
+        ...(tags !== undefined ? { tagsAddedBy: tagActorFrom(request.principal) } : {})
       });
       // Audit: asset created (issue #999). Identical shape + placement to the
       // external-backend branch above and to POST / (assets.ts:2762-2772), so an
@@ -7848,7 +7889,13 @@ export const assetsRouter: FastifyPluginAsync<AssetsRouterOptions> = async (fast
         return reply.code(404).send({ error: 'not_found' });
       }
       const merged = normalizeTags([...(asset.tags ?? []), ...request.body.tags]);
-      const updated = await repo.update(request.params.id, { tags: merged });
+      // Per-tag provenance (issue #1360): tags that are new on this asset record
+      // the acting principal and the write time; a tag that is already present
+      // keeps the provenance it has, so a repeat POST stays idempotent.
+      const updated = await repo.update(request.params.id, {
+        tags: merged,
+        tagsAddedBy: tagActorFrom(request.principal)
+      });
       if (!updated) {
         return reply.code(404).send({ error: 'not_found' });
       }
@@ -7874,6 +7921,10 @@ export const assetsRouter: FastifyPluginAsync<AssetsRouterOptions> = async (fast
         return reply.code(404).send({ error: 'not_found' });
       }
       const remaining = (asset.tags ?? []).filter((t) => t !== request.params.tag);
+      // Per-tag provenance (issue #1360): the repository recomputes the map from
+      // the surviving tags, so the removed tag's provenance goes with it and
+      // every survivor keeps its own. No actor is passed — a removal can never
+      // introduce a tag, so there is nothing for `addedBy` to describe.
       const updated = await repo.update(request.params.id, {
         tags: remaining
       });
@@ -7965,7 +8016,18 @@ export const assetsRouter: FastifyPluginAsync<AssetsRouterOptions> = async (fast
         request.body.status !== undefined
           ? (await repo.get(request.params.id))?.status
           : undefined;
-      const updated = await repo.update(request.params.id, request.body);
+      // Per-tag provenance (issue #1360). A PATCH that carries `tags` REPLACES
+      // the list wholesale, so the acting principal is attached for the tags
+      // the replacement introduces; survivors keep their existing provenance and
+      // dropped tags lose theirs (applyTagProvenance, src/data/asset-repo.ts).
+      // The field is added ONLY when `tags` is present, so a PATCH that does not
+      // touch tags is byte-identical to before.
+      const updated = await repo.update(
+        request.params.id,
+        request.body.tags !== undefined
+          ? { ...request.body, tagsAddedBy: tagActorFrom(request.principal) }
+          : request.body
+      );
       if (!updated) {
         return reply.code(404).send({ error: 'not_found' });
       }

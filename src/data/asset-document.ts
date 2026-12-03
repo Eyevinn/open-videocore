@@ -377,6 +377,16 @@ export type DocStorageTiering = z.infer<typeof StorageTieringSchema>;
 // Asset document (the four-namespace aggregate root)
 // ---------------------------------------------------------------------------
 
+// Per-tag provenance entry (issue #1360). Mirrors the `TagProvenance` type in
+// asset-repo.ts: `addedBy` is the acting principal (null when none was
+// resolvable, including for tags that predate this field) and `addedAt` is an
+// ISO-8601 instant (null when the attach time is unknown).
+export const TagProvenanceSchema = z.object({
+  addedBy: z.string().nullable(),
+  addedAt: z.string().nullable()
+});
+export type DocTagProvenance = z.infer<typeof TagProvenanceSchema>;
+
 export const AssetDocumentSchema = z.object({
   _id: z.string(), // ULID
   _rev: z.string().optional(), // CouchDB MVCC token
@@ -391,6 +401,17 @@ export const AssetDocumentSchema = z.object({
     slug: z.string().optional(),
     description: z.string().optional(),
     tags: z.array(z.string()).default([]),
+    // Per-tag provenance (issue #1360), keyed by tag value. `tags` above stays
+    // the source of truth for membership; this map only annotates it.
+    //
+    // BACKWARD COMPATIBILITY (no data migration): the field is OPTIONAL, so
+    // every document written before #1360 still parses — it simply has no map,
+    // and `fromAssetDocument` maps that to `tagProvenance: undefined`, which
+    // reads as `{ addedBy: null, addedAt: null }` per tag. Both members are
+    // nullable for the same reason, so a tag attached by an unidentifiable
+    // actor is storable without fabricating one. `schemaVersion` is therefore
+    // NOT bumped: this is a purely additive, optional field.
+    tagProvenance: z.record(TagProvenanceSchema).optional(),
     language: z.string().optional(),
     custom: z.record(z.unknown()).default({})
   }),
@@ -620,6 +641,13 @@ export function toAssetDocument(
       slug: asset.slug,
       description: asset.description,
       tags: asset.tags ?? [],
+      // Per-tag provenance (issue #1360). Written only when there is something
+      // to write, so an asset with no provenance round-trips with the field
+      // ABSENT — byte-identical to a pre-#1360 document.
+      tagProvenance:
+        asset.tagProvenance && Object.keys(asset.tagProvenance).length > 0
+          ? asset.tagProvenance
+          : undefined,
       custom: (asset.metadata as Record<string, unknown>) ?? {}
     },
     technical: technicalFromAsset(asset),
@@ -989,6 +1017,13 @@ export function fromAssetDocument(doc: AssetDocument): Asset {
         ? doc.descriptive.custom
         : undefined,
     tags: doc.descriptive.tags && doc.descriptive.tags.length > 0 ? doc.descriptive.tags : undefined,
+    // Per-tag provenance (issue #1360). Absent (pre-#1360 document) or empty
+    // both map to undefined, which `tagProvenanceFor()` reads as
+    // `{ addedBy: null, addedAt: null }` for each tag — no migration needed.
+    tagProvenance:
+      doc.descriptive.tagProvenance && Object.keys(doc.descriptive.tagProvenance).length > 0
+        ? doc.descriptive.tagProvenance
+        : undefined,
     audioTracks: doc.structural?.editorialAudio,
     subtitleTracks: doc.structural?.editorialSubtitles,
     // TAMS addressing (issue #165). Absent block / empty arrays map back to

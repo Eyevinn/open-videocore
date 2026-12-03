@@ -772,6 +772,12 @@ export type Asset = {
   // First-class, free-form string labels (issue #11). Deduplicated, order
   // preserved. Matched by SearchQuery.tags. Undefined until the first tag is set.
   tags?: string[];
+  // Per-tag provenance (issue #1360), keyed by tag value. ANNOTATION ONLY:
+  // `tags` above stays the source of truth for membership, and an entry here
+  // for a non-member tag is ignored. Undefined on every asset written before
+  // #1360 and on any asset whose tags all predate it; a member tag with no
+  // entry reads as `{ addedBy: null, addedAt: null }` (tagProvenanceFor()).
+  tagProvenance?: Record<string, TagProvenance>;
   // Multi-language audio tracks (issue #18). Editorial descriptors managed via
   // the dedicated /:id/audio-tracks routes. Undefined until the first track is
   // added.
@@ -860,6 +866,10 @@ export type CreateAssetInput = {
   metadata?: Record<string, unknown>;
   // Optional first-class tags supplied at creation time (issue #11).
   tags?: string[];
+  // Actor to record as `addedBy` for the tags supplied above (issue #1360).
+  // Omitted (or null) by every system/internal caller that has no resolvable
+  // principal, in which case the created tags carry `addedBy: null`.
+  tagsAddedBy?: string | null;
   // How the asset is entering the system (ADR-005). Defaults to 'upload'.
   sourceMethod?: AssetSourceMethod;
   originUri?: string;
@@ -950,6 +960,12 @@ export type UpdateAssetInput = {
   // First-class tags (issue #11). On PATCH this REPLACES the asset's tag list
   // wholesale (deduplicated). Append/remove-one live behind POST/DELETE /:id/tags.
   tags?: string[];
+  // Actor to record as `addedBy` for tags this patch introduces (issue #1360).
+  // Read ONLY when `tags` is present; tags that survive the replacement keep
+  // their existing provenance, and tags that disappear lose theirs. Omitted (or
+  // null) on any write path with no resolvable principal, which records
+  // `addedBy: null` rather than fabricating an actor.
+  tagsAddedBy?: string | null;
   // Multi-language tracks (issue #18). On update these REPLACE the asset's
   // respective track list wholesale; the add/remove-one semantics live behind
   // the dedicated /:id/audio-tracks and /:id/subtitle-tracks routes.
@@ -1590,6 +1606,121 @@ export function currentVersionId(versions: readonly Asset[]): string | undefined
   return ordered[ordered.length - 1].id;
 }
 
+// ---------------------------------------------------------------------------
+// Per-tag provenance (issue #1360)
+// ---------------------------------------------------------------------------
+
+// Who attached a tag, and when. `tags: string[]` (issue #11) remains the SOLE
+// source of truth for membership — this is a side map keyed by tag value that
+// annotates it, never a replacement for it.
+//
+// Both members are nullable because "unknown" is a real, expected state:
+//   - `addedBy: null` — no actor was resolvable on the write path, or the tag
+//     predates this field (an asset written before #1360 carries no provenance).
+//   - `addedAt: null`  — the time the tag was attached is genuinely unknown; we
+//     do NOT backfill a fabricated timestamp (e.g. the asset's updatedAt) for a
+//     pre-existing tag, since that would read as a fact we never recorded.
+// A tag with no entry at all reads as `{ addedBy: null, addedAt: null }` via
+// `tagProvenanceFor()`, which is what makes the field backward compatible with
+// zero data migration.
+export type TagProvenance = {
+  addedBy: string | null;
+  addedAt: string | null;
+};
+
+// Own-property read of a provenance map (issue #1360 hardening).
+//
+// A stored provenance map arrives either as a literal built in-process or as a
+// `JSON.parse`d CouchDB document body, so it carries `Object.prototype`, while
+// the key is an unvalidated caller-supplied tag (CONTRACT: `tagSchema` =
+// `z.string().min(1).max(128)`, src/routes/assets.ts:509). A plain `map[tag]`
+// therefore resolves tags named `constructor`, `toString`, `valueOf` or
+// `hasOwnProperty` to the truthy INHERITED member, which would be carried over
+// as `{ addedBy: undefined, addedAt: undefined }` — a shape
+// `TagProvenanceSchema` rejects (`addedBy`/`addedAt` are `z.string().nullable()`,
+// NOT optional — CONTRACT: src/data/asset-document.ts:384), failing the write on
+// the CouchDB tier at `AssetDocumentSchema.parse` (src/data/couch-asset-repo.ts).
+// Gate every lookup on own-property, the pattern already used by
+// `projectDrmStackConfig` (src/drm/drm-config.ts:500).
+function ownProvenanceEntry(
+  provenance: Readonly<Record<string, TagProvenance>> | undefined,
+  tag: string
+): TagProvenance | undefined {
+  if (provenance === undefined || provenance === null) return undefined;
+  if (!Object.prototype.hasOwnProperty.call(provenance, tag)) return undefined;
+  return provenance[tag];
+}
+
+// Recompute the provenance map for a new tag list, given the previous list and
+// its provenance. PURE (no I/O, no mutation of the inputs) so both repository
+// tiers can reuse it and the CouchDB tier can safely re-run it inside
+// `updateWithRetry`'s conflict-retry loop.
+//
+// Rules (issue #1360 acceptance):
+//   - a tag that is NEW on the asset        -> `{ addedBy, addedAt: now }`
+//   - a tag that already had provenance     -> carried over VERBATIM, so
+//     re-adding an existing tag is idempotent and a PATCH that keeps a tag
+//     keeps its original actor/time
+//   - a tag that survives but never had provenance (pre-#1360 "legacy" tag)
+//     -> still no entry, so it keeps reading as unknown rather than being
+//     re-stamped with whoever happened to run the next write
+//   - a tag that is gone from `nextTags`    -> its entry is dropped
+// An empty result is returned as `undefined` (stored as ABSENCE), so an asset
+// that never had provenance and one whose last provenanced tag was removed are
+// byte-identical documents — the same convention as `tags`/`thumbnailSizes`.
+export function applyTagProvenance(
+  existingTags: readonly string[],
+  existingProvenance: Readonly<Record<string, TagProvenance>> | undefined,
+  nextTags: readonly string[],
+  addedBy: string | null,
+  now: string
+): Record<string, TagProvenance> | undefined {
+  const previous = new Set(existingTags);
+  // Null-prototype result map: a tag is ANY caller-supplied string (CONTRACT:
+  // `tagSchema` = `z.string().min(1).max(128)`, src/routes/assets.ts:509), so it
+  // may be `__proto__`. On a `{}` map `next['__proto__'] = ...` hits the
+  // inherited setter and silently drops the entry instead of recording it; with
+  // a null prototype it becomes an ordinary own key that survives
+  // `JSON.stringify`/`JSON.parse` round-tripping through CouchDB.
+  const next: Record<string, TagProvenance> = Object.create(null) as Record<string, TagProvenance>;
+  for (const tag of nextTags) {
+    const carried = ownProvenanceEntry(existingProvenance, tag);
+    if (carried) {
+      // Idempotent: an already-provenanced tag keeps its original actor + time.
+      next[tag] = { addedBy: carried.addedBy, addedAt: carried.addedAt };
+      continue;
+    }
+    if (previous.has(tag)) {
+      // Legacy survivor: membership predates provenance, so leave it unknown.
+      continue;
+    }
+    next[tag] = { addedBy, addedAt: now };
+  }
+  return Object.keys(next).length > 0 ? next : undefined;
+}
+
+// Read the provenance of every tag an asset currently carries (issue #1360).
+// `tags` is the source of truth, so the result has exactly one entry per
+// current tag: a stored entry when there is one, otherwise the unknown pair
+// `{ addedBy: null, addedAt: null }`. A stale entry for a tag that is no longer
+// a member is ignored rather than returned, so the map can never contradict
+// membership. Never throws on a legacy asset (that is the whole point).
+export function tagProvenanceFor(
+  asset: Pick<Asset, 'tags' | 'tagProvenance'>
+): Record<string, TagProvenance> {
+  // Null-prototype for the same reason as `applyTagProvenance`: a tag named
+  // `__proto__` must read back as an own key rather than reassigning this map's
+  // prototype (which would drop the entry and contradict `tags`).
+  const out: Record<string, TagProvenance> = Object.create(null) as Record<string, TagProvenance>;
+  for (const tag of asset.tags ?? []) {
+    const entry = ownProvenanceEntry(asset.tagProvenance, tag);
+    out[tag] = entry
+      ? { addedBy: entry.addedBy, addedAt: entry.addedAt }
+      : { addedBy: null, addedAt: null };
+  }
+  return out;
+}
+
 // Deduplicate a tag list while preserving first-seen order (issue #11).
 export function normalizeTags(tags: readonly string[]): string[] {
   const seen = new Set<string>();
@@ -1732,6 +1863,12 @@ export class InMemoryAssetRepository implements AssetRepository {
       statusHistory: initialHistory(now),
       metadata: input.metadata,
       tags: input.tags ? normalizeTags(input.tags) : undefined,
+      // Per-tag provenance for creation-time tags (issue #1360). Every tag on a
+      // fresh asset is new, so each one is stamped with the supplied actor (or
+      // null when the caller has none) at `now`.
+      tagProvenance: input.tags
+        ? applyTagProvenance([], undefined, normalizeTags(input.tags), input.tagsAddedBy ?? null, now)
+        : undefined,
       sourceMethod: method,
       originUri: input.originUri,
       provenance: initialProvenance(now, method),
@@ -1996,6 +2133,16 @@ export class InMemoryAssetRepository implements AssetRepository {
     }
     if (patch.tags !== undefined) {
       next.tags = normalizeTags(patch.tags);
+      // Per-tag provenance (issue #1360). Recomputed from the PREVIOUS list +
+      // its provenance, so surviving tags keep theirs, new tags get the acting
+      // principal, and removed tags lose theirs.
+      next.tagProvenance = applyTagProvenance(
+        existing.tags ?? [],
+        existing.tagProvenance,
+        next.tags,
+        patch.tagsAddedBy ?? null,
+        now
+      );
     }
     if (patch.audioTracks !== undefined) {
       next.audioTracks = patch.audioTracks;

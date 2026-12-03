@@ -48,6 +48,7 @@ import {
   generateUniqueSlug,
   initialHistory,
   initialProvenance,
+  applyTagProvenance,
   normalizeTags,
   provenanceForPatch,
   MAX_LIMIT,
@@ -110,6 +111,12 @@ export class CouchAssetRepository implements AssetRepository {
       statusHistory: initialHistory(now),
       metadata: input.metadata,
       tags: input.tags ? normalizeTags(input.tags) : undefined,
+      // Per-tag provenance for creation-time tags (issue #1360), identical to
+      // the in-memory tier (src/data/asset-repo.ts): every tag on a fresh asset
+      // is new, so each is stamped with the supplied actor (or null) at `now`.
+      tagProvenance: input.tags
+        ? applyTagProvenance([], undefined, normalizeTags(input.tags), input.tagsAddedBy ?? null, now)
+        : undefined,
       sourceMethod: method,
       originUri: input.originUri,
       provenance: initialProvenance(now, method),
@@ -441,6 +448,16 @@ export class CouchAssetRepository implements AssetRepository {
     }
     if (patch.tags !== undefined) {
       next.tags = normalizeTags(patch.tags);
+      // Per-tag provenance (issue #1360). `applyTagProvenance` is pure, so it is
+      // safe to re-run on every updateWithRetry attempt: each attempt recomputes
+      // from the freshly refetched document's tags + provenance.
+      next.tagProvenance = applyTagProvenance(
+        existing.tags ?? [],
+        existing.tagProvenance,
+        next.tags,
+        patch.tagsAddedBy ?? null,
+        now
+      );
     }
     if (patch.audioTracks !== undefined) {
       next.audioTracks = patch.audioTracks;
