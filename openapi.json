@@ -2114,10 +2114,7 @@
                     },
                     "mediaId": {
                       "type": "string",
-                      "readOnly": true,
-                      "pattern": "^[0-9A-HJKMNP-TV-Z]{4}-[0-9]{6,}$",
-                      "example": "A7KD-000001",
-                      "description": "Short, human-quotable permanent identifier of the asset: a four-character workspace code (Crockford base32, no I/L/O/U) and a per-workspace running number, zero-padded to six digits and WIDENING past 999999 rather than wrapping - do not assume a fixed total length. Minted server-side when the asset is created and never reissued, including after archive or purge. READ-ONLY: it is not accepted in a create or update body (the create body is additionalProperties: false and any supplied value is ignored). Absent on assets created before this field existed, until the backfill has run."
+                      "description": "Short, human-quotable permanent identifier: a four-character workspace code (Crockford base32, no I/L/O/U) plus a per-workspace running number, zero-padded to six digits and widening past 999999 \u2014 do not assume a fixed total length. Minted server-side on create and never reissued, including after archive or purge. Read-only: a value sent in a create or update body is ignored."
                     },
                     "description": {
                       "type": "string"
@@ -2709,6 +2706,10 @@
                           },
                           "slug": {
                             "type": "string"
+                          },
+                          "mediaId": {
+                            "type": "string",
+                            "description": "Short, human-quotable permanent identifier: a four-character workspace code (Crockford base32, no I/L/O/U) plus a per-workspace running number, zero-padded to six digits and widening past 999999 \u2014 do not assume a fixed total length. Minted server-side on create and never reissued, including after archive or purge. Read-only: a value sent in a create or update body is ignored."
                           },
                           "description": {
                             "type": "string"
@@ -3444,6 +3445,10 @@
                           "slug": {
                             "type": "string"
                           },
+                          "mediaId": {
+                            "type": "string",
+                            "description": "Short, human-quotable permanent identifier: a four-character workspace code (Crockford base32, no I/L/O/U) plus a per-workspace running number, zero-padded to six digits and widening past 999999 \u2014 do not assume a fixed total length. Minted server-side on create and never reissued, including after archive or purge. Read-only: a value sent in a create or update body is ignored."
+                          },
                           "description": {
                             "type": "string"
                           },
@@ -4000,6 +4005,10 @@
                           },
                           "slug": {
                             "type": "string"
+                          },
+                          "mediaId": {
+                            "type": "string",
+                            "description": "Short, human-quotable permanent identifier: a four-character workspace code (Crockford base32, no I/L/O/U) plus a per-workspace running number, zero-padded to six digits and widening past 999999 \u2014 do not assume a fixed total length. Minted server-side on create and never reissued, including after archive or purge. Read-only: a value sent in a create or update body is ignored."
                           },
                           "description": {
                             "type": "string"
@@ -4633,6 +4642,10 @@
                     "slug": {
                       "type": "string"
                     },
+                    "mediaId": {
+                      "type": "string",
+                      "description": "Short, human-quotable permanent identifier: a four-character workspace code (Crockford base32, no I/L/O/U) plus a per-workspace running number, zero-padded to six digits and widening past 999999 \u2014 do not assume a fixed total length. Minted server-side on create and never reissued, including after archive or purge. Read-only: a value sent in a create or update body is ignored."
+                    },
                     "description": {
                       "type": "string"
                     },
@@ -5240,6 +5253,10 @@
                     },
                     "slug": {
                       "type": "string"
+                    },
+                    "mediaId": {
+                      "type": "string",
+                      "description": "Short, human-quotable permanent identifier: a four-character workspace code (Crockford base32, no I/L/O/U) plus a per-workspace running number, zero-padded to six digits and widening past 999999 \u2014 do not assume a fixed total length. Minted server-side on create and never reissued, including after archive or purge. Read-only: a value sent in a create or update body is ignored."
                     },
                     "description": {
                       "type": "string"
@@ -6027,10 +6044,7 @@
                     },
                     "mediaId": {
                       "type": "string",
-                      "readOnly": true,
-                      "pattern": "^[0-9A-HJKMNP-TV-Z]{4}-[0-9]{6,}$",
-                      "example": "A7KD-000001",
-                      "description": "Short, human-quotable permanent identifier of the asset: a four-character workspace code (Crockford base32, no I/L/O/U) and a per-workspace running number, zero-padded to six digits and WIDENING past 999999 rather than wrapping - do not assume a fixed total length. Minted server-side when the asset is created and never reissued, including after archive or purge. READ-ONLY: it is not accepted in a create or update body (the create body is additionalProperties: false and any supplied value is ignored). Absent on assets created before this field existed, until the backfill has run."
+                      "description": "Short, human-quotable permanent identifier: a four-character workspace code (Crockford base32, no I/L/O/U) plus a per-workspace running number, zero-padded to six digits and widening past 999999 \u2014 do not assume a fixed total length. Minted server-side on create and never reissued, including after archive or purge. Read-only: a value sent in a create or update body is ignored."
                     },
                     "description": {
                       "type": "string"
@@ -6656,6 +6670,10 @@
                     },
                     "slug": {
                       "type": "string"
+                    },
+                    "mediaId": {
+                      "type": "string",
+                      "description": "Short, human-quotable permanent identifier: a four-character workspace code (Crockford base32, no I/L/O/U) plus a per-workspace running number, zero-padded to six digits and widening past 999999 \u2014 do not assume a fixed total length. Minted server-side on create and never reissued, including after archive or purge. Read-only: a value sent in a create or update body is ignored."
                     },
                     "description": {
                       "type": "string"
@@ -7380,6 +7398,10 @@
                           },
                           "slug": {
                             "type": "string"
+                          },
+                          "mediaId": {
+                            "type": "string",
+                            "description": "Short, human-quotable permanent identifier: a four-character workspace code (Crockford base32, no I/L/O/U) plus a per-workspace running number, zero-padded to six digits and widening past 999999 \u2014 do not assume a fixed total length. Minted server-side on create and never reissued, including after archive or purge. Read-only: a value sent in a create or update body is ignored."
                           },
                           "description": {
                             "type": "string"
@@ -10828,6 +10850,10 @@
                     "slug": {
                       "type": "string"
                     },
+                    "mediaId": {
+                      "type": "string",
+                      "description": "Short, human-quotable permanent identifier: a four-character workspace code (Crockford base32, no I/L/O/U) plus a per-workspace running number, zero-padded to six digits and widening past 999999 \u2014 do not assume a fixed total length. Minted server-side on create and never reissued, including after archive or purge. Read-only: a value sent in a create or update body is ignored."
+                    },
                     "description": {
                       "type": "string"
                     },
@@ -11767,6 +11793,10 @@
                     "slug": {
                       "type": "string"
                     },
+                    "mediaId": {
+                      "type": "string",
+                      "description": "Short, human-quotable permanent identifier: a four-character workspace code (Crockford base32, no I/L/O/U) plus a per-workspace running number, zero-padded to six digits and widening past 999999 \u2014 do not assume a fixed total length. Minted server-side on create and never reissued, including after archive or purge. Read-only: a value sent in a create or update body is ignored."
+                    },
                     "description": {
                       "type": "string"
                     },
@@ -12615,6 +12645,10 @@
                     },
                     "slug": {
                       "type": "string"
+                    },
+                    "mediaId": {
+                      "type": "string",
+                      "description": "Short, human-quotable permanent identifier: a four-character workspace code (Crockford base32, no I/L/O/U) plus a per-workspace running number, zero-padded to six digits and widening past 999999 \u2014 do not assume a fixed total length. Minted server-side on create and never reissued, including after archive or purge. Read-only: a value sent in a create or update body is ignored."
                     },
                     "description": {
                       "type": "string"
@@ -13729,6 +13763,10 @@
                     "slug": {
                       "type": "string"
                     },
+                    "mediaId": {
+                      "type": "string",
+                      "description": "Short, human-quotable permanent identifier: a four-character workspace code (Crockford base32, no I/L/O/U) plus a per-workspace running number, zero-padded to six digits and widening past 999999 \u2014 do not assume a fixed total length. Minted server-side on create and never reissued, including after archive or purge. Read-only: a value sent in a create or update body is ignored."
+                    },
                     "description": {
                       "type": "string"
                     },
@@ -14292,6 +14330,10 @@
                     },
                     "slug": {
                       "type": "string"
+                    },
+                    "mediaId": {
+                      "type": "string",
+                      "description": "Short, human-quotable permanent identifier: a four-character workspace code (Crockford base32, no I/L/O/U) plus a per-workspace running number, zero-padded to six digits and widening past 999999 \u2014 do not assume a fixed total length. Minted server-side on create and never reissued, including after archive or purge. Read-only: a value sent in a create or update body is ignored."
                     },
                     "description": {
                       "type": "string"
@@ -14948,6 +14990,10 @@
                     },
                     "slug": {
                       "type": "string"
+                    },
+                    "mediaId": {
+                      "type": "string",
+                      "description": "Short, human-quotable permanent identifier: a four-character workspace code (Crockford base32, no I/L/O/U) plus a per-workspace running number, zero-padded to six digits and widening past 999999 \u2014 do not assume a fixed total length. Minted server-side on create and never reissued, including after archive or purge. Read-only: a value sent in a create or update body is ignored."
                     },
                     "description": {
                       "type": "string"
@@ -15721,6 +15767,10 @@
                     "slug": {
                       "type": "string"
                     },
+                    "mediaId": {
+                      "type": "string",
+                      "description": "Short, human-quotable permanent identifier: a four-character workspace code (Crockford base32, no I/L/O/U) plus a per-workspace running number, zero-padded to six digits and widening past 999999 \u2014 do not assume a fixed total length. Minted server-side on create and never reissued, including after archive or purge. Read-only: a value sent in a create or update body is ignored."
+                    },
                     "description": {
                       "type": "string"
                     },
@@ -16273,6 +16323,10 @@
                     },
                     "slug": {
                       "type": "string"
+                    },
+                    "mediaId": {
+                      "type": "string",
+                      "description": "Short, human-quotable permanent identifier: a four-character workspace code (Crockford base32, no I/L/O/U) plus a per-workspace running number, zero-padded to six digits and widening past 999999 \u2014 do not assume a fixed total length. Minted server-side on create and never reissued, including after archive or purge. Read-only: a value sent in a create or update body is ignored."
                     },
                     "description": {
                       "type": "string"
@@ -16828,6 +16882,10 @@
                     },
                     "slug": {
                       "type": "string"
+                    },
+                    "mediaId": {
+                      "type": "string",
+                      "description": "Short, human-quotable permanent identifier: a four-character workspace code (Crockford base32, no I/L/O/U) plus a per-workspace running number, zero-padded to six digits and widening past 999999 \u2014 do not assume a fixed total length. Minted server-side on create and never reissued, including after archive or purge. Read-only: a value sent in a create or update body is ignored."
                     },
                     "description": {
                       "type": "string"

@@ -422,8 +422,18 @@ describe('mediaId on asset create (issue #1366, ADR-028)', () => {
     );
   });
 
-  // ---- the published contract documents mediaId as readOnly --------------
-  it('documents mediaId as readOnly on the asset schema and not on any request body', () => {
+  // ---- the published contract documents mediaId, and never accepts it -----
+  // Asserts ONLY what `pnpm generate:openapi` provably emits for a described
+  // optional `z.string()`: the property, its `type`, and the `description`
+  // carried over from the `.describe()` on `assetSchema.mediaId`
+  // (src/routes/assets.ts). Keywords the generator does not emit (`readOnly`,
+  // `pattern`, `example`) are deliberately NOT asserted — openapi.json is
+  // regenerated and committed on every push to main
+  // (.github/workflows/update-openapi.yml), so anything hand-written here
+  // would be erased and fail this test on the next unrelated PR. The canonical
+  // format lives in MEDIA_ID_PATTERN and is pinned by 'pins the canonical
+  // pattern' below, against the code rather than the spec.
+  it('documents mediaId on the asset schema and not on any request body', () => {
     const spec = JSON.parse(
       readFileSync(new URL('../openapi.json', import.meta.url), 'utf8')
     ) as Record<string, any>;
@@ -431,12 +441,17 @@ describe('mediaId on asset create (issue #1366, ADR-028)', () => {
     const created =
       spec.paths['/api/v1/assets/'].post.responses['201'].content['application/json'].schema;
     expect(created.properties.mediaId).toBeDefined();
-    expect(created.properties.mediaId.readOnly).toBe(true);
     expect(created.properties.mediaId.type).toBe('string');
+    expect(typeof created.properties.mediaId.description).toBe('string');
+    // The read-only nature is stated in prose, since the generator emits no
+    // `readOnly` keyword.
+    expect(created.properties.mediaId.description).toMatch(/read-only/i);
 
     const read =
       spec.paths['/api/v1/assets/{id}'].get.responses['200'].content['application/json'].schema;
-    expect(read.properties.mediaId.readOnly).toBe(true);
+    expect(read.properties.mediaId).toBeDefined();
+    expect(read.properties.mediaId.type).toBe('string');
+    expect(read.properties.mediaId.description).toBe(created.properties.mediaId.description);
 
     // Never writable: absent from the create and patch bodies, both of which
     // are additionalProperties: false so a client cannot smuggle one in.
