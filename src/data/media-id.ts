@@ -81,6 +81,63 @@ export function formatMediaId(code: string, n: number): string {
   return `${code}-${String(n).padStart(MEDIA_NUMBER_MIN_DIGITS, '0')}`;
 }
 
+// ---------------------------------------------------------------------------
+// Inbound normalisation (ADR-028 §3.4, D6 — issue #1368)
+// ---------------------------------------------------------------------------
+
+// Crockford homoglyph folds, applied to the CODE half only. These are the
+// substitutions Crockford's alphabet defines for the characters it excludes:
+// `I` and `L` read as `1`, `O` reads as `0`. `U` is NOT folded — it is excluded
+// from the alphabet outright (MEDIA_CODE_ALPHABET), so a `U` is a hard
+// validation error rather than a guess at what the reader meant.
+export const MEDIA_CODE_HOMOGLYPHS: Readonly<Record<string, string>> = {
+  I: '1',
+  L: '1',
+  O: '0'
+};
+
+// Normalise an inbound Media ID (route param, search term, backfill input) to
+// the single canonical upper-case representation that is stored in
+// `administrative.mediaId` and mirrored at the document's top level — which is
+// what makes an exact `$eq` selector correct (ADR-028 §6.7; CouchDB `$eq` on a
+// string is case-SENSITIVE).
+//
+// Order, exactly as ADR-028 §3.4 fixes it:
+//   1. strip whitespace (including internal, so a value read aloud and typed
+//      with a space survives);
+//   2. upper-case;
+//   3. Crockford homoglyph fold on the code half only — digits are digits, so
+//      the number half is never folded;
+//   4. accept the value with OR without the hyphen: the code is fixed-width
+//      (MEDIA_CODE_LENGTH), so the split is unambiguous;
+//   5. validate against MEDIA_ID_PATTERN.
+//
+// Returns the canonical form, or `undefined` when the input is not a Media ID
+// at all — the caller maps that to 400 (route) or to "no Media ID term"
+// (search). It never throws and never guesses a number: `A7KD-1` is rejected
+// rather than padded, because the stored form always carries at least six
+// digits and padding an arbitrary input would invent an identifier.
+export function normaliseMediaId(input: string): string | undefined {
+  const compact = input.replace(/\s+/g, '').toUpperCase();
+  if (compact.length === 0) {
+    return undefined;
+  }
+  const hyphen = compact.indexOf('-');
+  const rawCode = hyphen >= 0 ? compact.slice(0, hyphen) : compact.slice(0, MEDIA_CODE_LENGTH);
+  const number = hyphen >= 0 ? compact.slice(hyphen + 1) : compact.slice(MEDIA_CODE_LENGTH);
+  // A second hyphen is not a Media ID with a missing separator, it is a
+  // different string (e.g. a slug such as `brave-river-042`), so it is rejected
+  // rather than silently re-joined.
+  if (number.includes('-')) {
+    return undefined;
+  }
+  const code = Array.from(rawCode)
+    .map((ch) => MEDIA_CODE_HOMOGLYPHS[ch] ?? ch)
+    .join('');
+  const candidate = `${code}-${number}`;
+  return MEDIA_ID_PATTERN.test(candidate) ? candidate : undefined;
+}
+
 // Draw a code from a CSPRNG (`node:crypto.randomInt`, no new dependency) over
 // the 32-symbol alphabet. Uniqueness is NEVER left to this draw: the claim in
 // `resolveWorkspaceCode` is what enforces it (ADR-028 §3.2).

@@ -15,7 +15,7 @@
 import { ulid } from 'ulid';
 import { withinCreatedRange } from './created-range.js';
 import { currentDocumentStackName } from '../services/request-stack-context.js';
-import { InMemoryMediaIdMinter } from './media-id.js';
+import { InMemoryMediaIdMinter, normaliseMediaId } from './media-id.js';
 // Shared DRM vocabulary (ADR-008 §5.1/§8), in its own module so the asset model
 // and the per-execution request (pipeline-repo.ts) import the same enums
 // without importing each other.
@@ -1209,6 +1209,22 @@ export interface AssetRepository {
   // TAMS flow-id push-down in couch-search-repo.ts), so CouchDB filters within
   // the tenant database rather than the caller paging the whole asset set.
   getByExternalId(namespace: string, id: string): Promise<Asset | undefined>;
+  // Resolve an asset by its Media ID (ADR-028 §6.6, issue #1368), scoped to the
+  // repository's (structurally isolated) workspace — one CouchDB database is one
+  // workspace here, so a Media ID minted in another workspace is invisible and
+  // reads as undefined (the route maps that to 404, never a cross-workspace
+  // leak). Used by the `/by-media-id/:mediaId` resolver route.
+  //
+  // The argument MUST already be canonical (upper case, single hyphen): the
+  // stored value and the top-level `mediaId` mirror are always canonical and the
+  // CouchDB push-down is an exact `$eq`, which is case-sensitive. Callers run
+  // `normaliseMediaId` (data/media-id.ts) first; both implementations normalise
+  // defensively so a direct caller cannot get a false miss.
+  //
+  // Index-backed, NOT a linear scan: the CouchDB implementation queries the
+  // top-level `mediaId` mirror written by `toDoc` (couch-asset-repo.ts),
+  // exactly as getBySlug queries the `slug` mirror.
+  getByMediaId(mediaId: string): Promise<Asset | undefined>;
   // Attach or change an upstream external identifier on an asset (issue #577,
   // ADR-019). This is the DEDICATED system write path for the
   // `administrative.externalIdentifiers` set — distinct from `update()` (the
@@ -1955,6 +1971,26 @@ export class InMemoryAssetRepository implements AssetRepository {
   async getBySlug(slug: string): Promise<Asset | undefined> {
     for (const a of this.store.values()) {
       if (a.slug === slug) {
+        return { ...a };
+      }
+    }
+    return undefined;
+  }
+
+  // Resolve by Media ID (ADR-028 §6.6, issue #1368). Scans this store, which
+  // holds exactly one tenant's assets, so the lookup is inherently
+  // workspace-scoped — mirroring getBySlug's isolation; a Media ID minted by
+  // another repository instance simply is not here. The comparison is on the
+  // canonical form (normaliseMediaId) so a lower- or mixed-case value resolves
+  // the same asset as the stored upper-case one, and an input that is not a
+  // Media ID at all misses rather than matching something unrelated.
+  async getByMediaId(mediaId: string): Promise<Asset | undefined> {
+    const canonical = normaliseMediaId(mediaId);
+    if (!canonical) {
+      return undefined;
+    }
+    for (const a of this.store.values()) {
+      if (a.mediaId === canonical) {
         return { ...a };
       }
     }

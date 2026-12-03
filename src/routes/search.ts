@@ -49,6 +49,11 @@ import {
   type SearchRepository
 } from '../data/search-repo.js';
 import { authGate } from '../auth/middleware.js';
+// Media ID normalisation (ADR-028 §3.4, issue #1368) — the SAME definition the
+// `/api/v1/assets/by-media-id/{mediaId}` resolver route and the shared matcher
+// use, so an identifier accepted by the lookup is accepted here on identical
+// terms.
+import { normaliseMediaId } from '../data/media-id.js';
 
 const errorSchema = z.object({ error: z.string(), message: z.string().optional() });
 
@@ -115,6 +120,22 @@ const assetSchema = z.object({
         'the ingest `title` field or the legacy `name` alias.'
     ),
   description: z.string().optional(),
+  // Media ID (ADR-028, issue #1368) — the same read-only, server-minted
+  // identifier `assetSchema` in src/routes/assets.ts publishes, projected here
+  // so a caller that searched BY Media ID (`?mediaId=` or `?q=<media id>`) can
+  // read back the value that matched instead of correlating by `id`. Optional:
+  // an asset created before the Media ID existed carries none until the
+  // backfill runs.
+  mediaId: z
+    .string()
+    .optional()
+    .describe(
+      'Short, human-quotable permanent identifier of the asset: a ' +
+        'four-character workspace code (Crockford base32, no I/L/O/U) plus a ' +
+        'per-workspace running number, zero-padded to six digits and widening ' +
+        'past 999999 — do not assume a fixed total length. Minted server-side ' +
+        'on create and never reissued. Read-only.'
+    ),
   status: z.string(),
   parentId: z.string().optional(),
   objectKey: z.string().optional(),
@@ -192,7 +213,36 @@ const searchQuerySchema = z
         'Case-insensitive free-text query matched against the asset title ' +
           '(the canonical `name` field, persisted at `descriptive.title`) and ' +
           'description. Matches title whether the client set it through the ' +
-          'ingest `title` field or the legacy `name` alias (issue #347).'
+          'ingest `title` field or the legacy `name` alias (issue #347). A ' +
+          'term that is a COMPLETE Media ID (`A7KD-000001`, in any case, hyphen ' +
+          'optional) additionally matches the asset carrying it by exact ' +
+          'equality, so pasting a quoted Media ID here finds that asset ' +
+          '(ADR-028). A partial Media ID matches nothing: an identifier lookup ' +
+          'is exact, never a prefix or substring match.'
+      ),
+    // Media ID exact-equality filter (ADR-028 D9, issue #1368). A plain
+    // non-empty string on the wire, not a `.regex()`: the accepted grammar is
+    // deliberately wider than the canonical stored form (case-insensitive,
+    // hyphen optional — ADR-028 §3.4), so it is validated AFTER normalisation
+    // in the handler, which answers 400 `invalid_media_id` for a value that is
+    // not a Media ID at all. Same bound and same reasoning as the resolver
+    // route's param (src/routes/assets.ts mediaIdParamsSchema).
+    mediaId: z
+      .string()
+      .min(1)
+      .max(64)
+      .optional()
+      .describe(
+        "Exact-match Media ID filter (`<CODE>-<NUMBER>`, e.g. `A7KD-000001`). " +
+          'Case-insensitive and the hyphen may be omitted; the code half folds ' +
+          'the Crockford homoglyphs `I`/`L` to `1` and `O` to `0`. Exact ' +
+          'equality only — never a partial or prefix match — and applied ' +
+          'independently of `q`. Asset-only: supplying it excludes all ' +
+          'collection hits, since a collection is never minted a Media ID. A ' +
+          'value that is not a Media ID is rejected with 400 ' +
+          '`invalid_media_id`. For a single-asset lookup prefer ' +
+          '`GET /api/v1/assets/by-media-id/{mediaId}`, which answers 404 when ' +
+          'nothing carries it.'
       ),
     tags: tagsSchema,
     mimeType: z
@@ -348,14 +398,58 @@ export const searchRouter: FastifyPluginAsync<SearchRouterOptions> = async (fast
           '`archivedAt`/`purgeAfter`/`retentionMs`, identical in shape and ' +
           'meaning to the member on `GET /api/v1/assets/{id}` — so ' +
           '`?status=archived` answers "when may this be purged?" without a ' +
-          'second call. The member is absent on every non-archived hit.',
+          'second call. The member is absent on every non-archived hit. ' +
+          'MEDIA ID (ADR-028, issue #1368): an asset is findable by its ' +
+          'human-quotable Media ID two ways — `?mediaId=` (an exact-equality ' +
+          'filter in the exact-filter tier, asset-only) and `?q=` when the ' +
+          'free-text term IS a complete Media ID, which matches that asset by ' +
+          'exact equality in addition to the usual name/description substring ' +
+          'match. Both accept the identifier in ANY case and with the hyphen ' +
+          'omitted, and both are exact: a partial Media ID matches nothing, ' +
+          'because an identifier lookup must not answer with a near-miss ' +
+          "asset. Matching is scoped to the caller's workspace, so a Media ID " +
+          'minted in another workspace never appears in these results. An ' +
+          'asset created before Media IDs existed carries none until the ' +
+          'backfill runs and cannot be found this way.',
         querystring: searchQuerySchema,
         response: { 200: searchResultSchema, 400: errorSchema }
       }
     },
     async (request, reply) => {
-      const { q, tags, mimeType, status, from, to, tamsFlowId, tamsTimerange, page, pageSize } =
-        request.query;
+      const {
+        q,
+        tags,
+        mimeType,
+        mediaId,
+        status,
+        from,
+        to,
+        tamsFlowId,
+        tamsTimerange,
+        page,
+        pageSize
+      } = request.query;
+      // Normalise the Media ID filter at the boundary (ADR-028 §3.4, issue
+      // #1368) so the repository compares canonical forms and the CouchDB
+      // backend can push an exact (case-SENSITIVE) `$eq` down. A value that is
+      // not a Media ID is a caller mistake, not an empty result set, so it is
+      // named here rather than silently answering zero hits — the same choice
+      // the `mimeType` gate below makes and the same `invalid_media_id` code
+      // `GET /api/v1/assets/by-media-id/{mediaId}` returns.
+      let mediaIdFilter: string | undefined;
+      if (mediaId !== undefined) {
+        mediaIdFilter = normaliseMediaId(mediaId);
+        if (!mediaIdFilter) {
+          return reply.code(400).send({
+            error: 'invalid_media_id',
+            message:
+              `"${mediaId}" is not a Media ID. The format is <CODE>-<NUMBER>: ` +
+              'four Crockford base32 characters (0-9, A-Z excluding I, L, O, U) ' +
+              'then at least six digits, e.g. A7KD-000001. Case does not matter ' +
+              'and the hyphen may be omitted.'
+          });
+        }
+      }
       // Reject a `mimeType` that can never match any asset here (issue #822):
       // MIME-shaped, no container family resolves it, AND it is not a content
       // type this API accepts on upload. The filter compares against ffprobe's
@@ -384,6 +478,8 @@ export const searchRouter: FastifyPluginAsync<SearchRouterOptions> = async (fast
         q,
         tags,
         mimeType,
+        // Canonical form only (issue #1368); undefined when the caller sent none.
+        mediaId: mediaIdFilter,
         metadata,
         status,
         ...created.range,
