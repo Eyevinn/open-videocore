@@ -683,6 +683,63 @@ Field notes- name — Canonical editorial title of the asset. Set on ingest via 
 - packagedOutputStale — True when the packaged output (manifestUrls, packagedOutput) was produced from an EARLIER encode than the current renditions — set when a re-encode completes and no new package follows it. Omitted (never false) when the two agree. The manifests are left in place and keep playing the previous package; re-run packaging to resolve it, which clears this flag and repoints manifestUrls.
 - retention — Retention window for an archived asset (issue #1034). Present only while status is archived; absent on every other asset.
 
+  GET /api/v1/assets/by-media-id/{mediaId}
+
+  Resolve an asset by its Media ID
+
+  Resolve a single asset by its Media ID (ADR-028) — the short, human-quotable permanent identifier <CODE>-<NUMBER>, a four-character workspace code (Crockford base32, no I/L/O/U) plus a per-workspace running number zero-padded to six digits and widening past 999999, so do not assume a fixed total length. Matching is CASE-INSENSITIVE and the hyphen is optional: A7KD-000001, a7kd-000001 and a7kd000001 all resolve the same asset, and the code half additionally folds the Crockford homoglyphs I/L to 1 and O to 0. The lookup is scoped to the caller’s workspace, so a Media ID belonging to another workspace is indistinguishable from an unknown one: both answer 404 not_found. A value that is not a Media ID at all is rejected with 400 invalid_media_id.
+
+  Parameters
+Name | In | Type | Required | Description
+mediaId | path | string | required | Media ID of the asset: <CODE>-<NUMBER> (e.g. A7KD-000001). Case-insensitive, and the hyphen may be omitted (a7kd000001); the code half also folds the Crockford homoglyphs I/L to 1 and O to 0. Required, non-empty.
+  Response
+Response 200 (application/json)
+{
+  "id": "string",
+  "name": "string",
+  "status": "uploading",
+  "statusHistory": [
+    {
+      "at": "string",
+      "from": "uploading",
+      "to": "uploading",
+      "reason": "string"
+    }
+  ],
+  "createdAt": "string",
+  "updatedAt": "string",
+  "slug": "string",
+  "mediaId": "string",
+  "description": "string",
+  "reviewState": "draft",
+  "deleteLock": {
+    "locked": true,
+    "lockedAt": "string",
+    "reason": "string",
+    "lockedBy": "string"
+  },
+  "storageTiering": {
+    "tiers": {
+      "source": "hot",
+      "renditions": "hot",
+      "packaged": "hot",
+      "subtitles": "hot",
+      "thumbnails": "hot"
+    },
+    "rehydrating": [
+      {
+        "byteClass": "source",
+        "startedAt": "string"
+      }
+    ]
+  }
+}
+Field notes- name — Canonical editorial title of the asset. Set on ingest via title (or the legacy name alias) and persisted to descriptive.title; this is the single documented location for title across GET, list, and search responses. There is no separate top-level title field.
+- mediaId — Short, human-quotable permanent identifier: a four-character workspace code (Crockford base32, no I/L/O/U) plus a per-workspace running number, zero-padded to six digits and widening past 999999 — do not assume a fixed total length. Minted server-side on create and never reissued, including after archive or purge. Read-only: a value sent in a create or update body is ignored.
+- sourceSizeBytes — Byte length of the stored source object, as recorded when ingest completed. Omitted — never 0 — when no length was ever recorded for the current object key, e.g. an asset ingested through a finalize path that could not learn the size. A present value always describes the current objectKey.
+- packagedOutputStale — True when the packaged output (manifestUrls, packagedOutput) was produced from an EARLIER encode than the current renditions — set when a re-encode completes and no new package follows it. Omitted (never false) when the two agree. The manifests are left in place and keep playing the previous package; re-run packaging to resolve it, which clears this flag and repoints manifestUrls.
+- retention — Retention window for an archived asset (issue #1034). Present only while status is archived; absent on every other asset.
+
   GET /api/v1/assets/by-tams-address
 
   Look up an asset by its TAMS flow/timerange address.
@@ -3032,11 +3089,12 @@ Search
 
   Full-text and metadata search across assets (canonical). Combines exact filters (`tags`, `mimeType`, `metadata.<key>`, `tamsFlowId`, `tamsTimerange`) with free-text `q`, all ANDed, paginated.
 
-  The single canonical search endpoint. Combines an exact-filter tier (tags, mimeType, metadata.<key>, tamsFlowId, tamsTimerange) with a free-text tier (q, matched case-insensitively over name and description). All filters are ANDed; omit them all to list every asset and collection in the workspace. Both assets AND collections are searched (issue #561): a collection matches on its name/description/tags and its open custom bag (via metadata.<key>). Asset-only filters (mimeType, tamsFlowId, tamsTimerange) never match a collection. Asset hits and collection hits are returned in separate arrays and each carries a type discriminator ('asset' | 'collection') so they are unambiguously distinguishable. mimeType filters on the extracted container format and accepts either a container token (mp4) or a common media MIME type (video/mp4), which is resolved onto the container family it names (issue #822). Results are paginated via page/pageSize and returned as { assets, collections, total, collectionTotal, page }. The exact-filter tier also carries status (exact lifecycle match, asset-only) and an inclusive created-at range from/to (issue #833); both are applied to the whole matched set before pagination, so they narrow total and every page rather than the page in hand. Results are ALWAYS CURRENT and there is no reindex step (issue #929): this endpoint reads the stored assets and collections per request rather than consulting a separately maintained index, so an edit made through PATCH /api/v1/assets/{id} or PATCH /api/v1/collections/{id} — a rename included — is reflected by the next search with nothing called in between. An asset hit that is archived additionally carries the derived read-only retention window (issue #1034) — archivedAt/purgeAfter/retentionMs, identical in shape and meaning to the member on GET /api/v1/assets/{id} — so ?status=archived answers "when may this be purged?" without a second call. The member is absent on every non-archived hit.
+  The single canonical search endpoint. Combines an exact-filter tier (tags, mimeType, metadata.<key>, tamsFlowId, tamsTimerange) with a free-text tier (q, matched case-insensitively over name and description). All filters are ANDed; omit them all to list every asset and collection in the workspace. Both assets AND collections are searched (issue #561): a collection matches on its name/description/tags and its open custom bag (via metadata.<key>). Asset-only filters (mimeType, tamsFlowId, tamsTimerange) never match a collection. Asset hits and collection hits are returned in separate arrays and each carries a type discriminator ('asset' | 'collection') so they are unambiguously distinguishable. mimeType filters on the extracted container format and accepts either a container token (mp4) or a common media MIME type (video/mp4), which is resolved onto the container family it names (issue #822). Results are paginated via page/pageSize and returned as { assets, collections, total, collectionTotal, page }. The exact-filter tier also carries status (exact lifecycle match, asset-only) and an inclusive created-at range from/to (issue #833); both are applied to the whole matched set before pagination, so they narrow total and every page rather than the page in hand. Results are ALWAYS CURRENT and there is no reindex step (issue #929): this endpoint reads the stored assets and collections per request rather than consulting a separately maintained index, so an edit made through PATCH /api/v1/assets/{id} or PATCH /api/v1/collections/{id} — a rename included — is reflected by the next search with nothing called in between. An asset hit that is archived additionally carries the derived read-only retention window (issue #1034) — archivedAt/purgeAfter/retentionMs, identical in shape and meaning to the member on GET /api/v1/assets/{id} — so ?status=archived answers "when may this be purged?" without a second call. The member is absent on every non-archived hit. MEDIA ID (ADR-028, issue #1368): an asset is findable by its human-quotable Media ID two ways — ?mediaId= (an exact-equality filter in the exact-filter tier, asset-only) and ?q= when the free-text term IS a complete Media ID, which matches that asset by exact equality in addition to the usual name/description substring match. Both accept the identifier in ANY case and with the hyphen omitted, and both are exact: a partial Media ID matches nothing, because an identifier lookup must not answer with a near-miss asset. Matching is scoped to the caller's workspace, so a Media ID minted in another workspace never appears in these results. An asset created before Media IDs existed carries none until the backfill runs and cannot be found this way.
 
   Parameters
 Name | In | Type | Required | Description
-q | query | string | optional | Case-insensitive free-text query matched against the asset title (the canonical name field, persisted at descriptive.title) and description. Matches title whether the client set it through the ingest title field or the legacy name alias (issue #347).
+q | query | string | optional | Case-insensitive free-text query matched against the asset title (the canonical name field, persisted at descriptive.title) and description. Matches title whether the client set it through the ingest title field or the legacy name alias (issue #347). A term that is a COMPLETE Media ID (A7KD-000001, in any case, hyphen optional) additionally matches the asset carrying it by exact equality, so pasting a quoted Media ID here finds that asset (ADR-028). A partial Media ID matches nothing: an identifier lookup is exact, never a prefix or substring match.
+mediaId | query | string | optional | Exact-match Media ID filter (<CODE>-<NUMBER>, e.g. A7KD-000001). Case-insensitive and the hyphen may be omitted; the code half folds the Crockford homoglyphs I/L to 1 and O to 0. Exact equality only — never a partial or prefix match — and applied independently of q. Asset-only: supplying it excludes all collection hits, since a collection is never minted a Media ID. A value that is not a Media ID is rejected with 400 invalid_media_id. For a single-asset lookup prefer GET /api/v1/assets/by-media-id/{mediaId}, which answers 404 when nothing carries it.
 tags | query | string | optional |
 mimeType | query | string | optional | Container-format filter, matched against the probe-extracted technicalMetadata.containerFormat. Accepts either a bare container token (mp4, mov, webm, matroska) or a common media MIME type (video/mp4), which is resolved onto the ffprobe container family it names — so video/mp4 matches an asset stored as mov,mp4,m4a (issue #822). Matching is case-insensitive and per family token. A MIME-shaped value that neither maps to a container family nor names a content type this API accepts on upload can never match any asset, and is rejected with 400 unsupported_mime_type rather than silently returning an empty result set.
 status | query | string (uploading, processing, ready, failed, archived) | optional | Exact-match lifecycle status filter, identical in accepted values and match semantics to GET /api/v1/assets/?status=. Applied independently of q, so the same status answers the same asset set with or without a free-text term. Asset-only: supplying it excludes all collection hits, since a collection has no lifecycle status.
@@ -3066,6 +3124,7 @@ Response 200 (application/json)
       "updatedAt": "string",
       "type": "asset",
       "description": "string",
+      "mediaId": "string",
       "parentId": "string",
       "objectKey": "string",
       "technicalMetadata": {
@@ -3079,8 +3138,7 @@ Response 200 (application/json)
         "extractedAt": "string",
         "frameRate": 0,
         "startTimecode": "string"
-      },
-      "technicalMetadataError": "string"
+      }
     }
   ],
   "collections": [
@@ -4030,7 +4088,7 @@ URL: https://videocore.pages.osaas.io/api-reference.html
 
 API reference
 
-Every endpoint, grouped by resource, generated straight from the committed openapi.json (127 endpoints across 19 groups). If you're looking for how to accomplish something rather than a single endpoint's exact shape, start with the guides instead — each one links back to the relevant endpoints here.
+Every endpoint, grouped by resource, generated straight from the committed openapi.json (128 endpoints across 19 groups). If you're looking for how to accomplish something rather than a single endpoint's exact shape, start with the guides instead — each one links back to the relevant endpoints here.
 
 Health2
 Liveness probes.
@@ -4040,7 +4098,7 @@ Optional services4
 Discover and provision add-on OSC services for a workspace.
 Profiles10
 Transcoding profiles served to the transcoder via the public, unauthenticated index.yml endpoint.
-Assets55
+Assets56
 Asset lifecycle, ingest, upload, transcode, package, thumbnails, tracks, tags, delivery.
 Jobs3
 Background job status for asynchronous asset operations.
@@ -4903,7 +4961,7 @@ Example prompts for driving open-videocore from an AI agent — send a large fil
 
 Reference
 
-Looking for one endpoint's exact parameters or response shape? The API reference covers all 127 endpoints, generated from the committed openapi.json.
+Looking for one endpoint's exact parameters or response shape? The API reference covers all 128 endpoints, generated from the committed openapi.json.
 
   Introduction
 What open-videocore is and how it's put together.

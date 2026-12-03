@@ -116,6 +116,12 @@ export class PerWorkspaceAssetRepository implements AssetRepository {
   async getByExternalId(namespace: string, id: string): Promise<Asset | undefined> {
     return (await this.repo()).getByExternalId(namespace, id);
   }
+  // Media ID lookup (ADR-028 §6.6, issue #1368). Resolved against the stack this
+  // request belongs to, so the lookup can only ever reach the caller's own
+  // workspace database — the same scoping every other method here inherits.
+  async getByMediaId(mediaId: string): Promise<Asset | undefined> {
+    return (await this.repo()).getByMediaId(mediaId);
+  }
   async attachExternalId(id: string, input: AttachExternalIdInput): Promise<Asset | undefined> {
     return (await this.repo()).attachExternalId(id, input);
   }

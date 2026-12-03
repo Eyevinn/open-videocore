@@ -67,11 +67,29 @@ import {
   isTombstoneDoc,
   toTombstoneDocument
 } from './asset-tombstone.js';
-import { updateWithRetry, type StoredDoc, type StackCouch } from './couchdb.js';
-import { mintMediaId } from './media-id.js';
+import {
+  updateWithRetry,
+  type MangoIndexDef,
+  type StoredDoc,
+  type StackCouch
+} from './couchdb.js';
+import { mintMediaId, normaliseMediaId } from './media-id.js';
 import { currentDocumentStackName } from '../services/request-stack-context.js';
 
 const RESOURCE_TYPE = 'asset';
+
+// Covering json index for the Media ID equality lookup (ADR-028 §6.5, issue
+// #1368). Fields in index order: the `resourceType` discriminator every asset
+// selector pins (couch-asset-repo.ts RESOURCE_TYPE) then the top-level `mediaId`
+// mirror toDoc() writes. Declared through StackCouch.ensureIndex
+// (CONTRACT: src/data/couchdb.ts:31 — `MangoIndexDef`; :164 — `ensureIndex`),
+// exported so the search backend declares the SAME index rather than a second
+// one over the same fields.
+export const MEDIA_ID_LOOKUP_INDEX: MangoIndexDef = {
+  ddoc: 'assets-by-media-id',
+  name: 'assets-by-media-id',
+  fields: ['resourceType', 'mediaId']
+};
 
 // A factory returning the stack's StackCouch, reusing one shared CouchDB
 // connection (nano ServerScope).
@@ -178,6 +196,49 @@ export class CouchAssetRepository implements AssetRepository {
   async getBySlug(slug: string): Promise<Asset | undefined> {
     const couch = this.couchFor();
     const matches = await couch.find({ resourceType: RESOURCE_TYPE, slug }, { limit: 1 });
+    const doc = matches.find((d) => d.resourceType === RESOURCE_TYPE);
+    if (!doc) {
+      return undefined;
+    }
+    return fromDoc(doc);
+  }
+
+  // Resolve by Media ID (ADR-028 §6.6, issue #1368). Queries the top-level
+  // `mediaId` mirror emitted by toDoc() below with the same selector style as
+  // getBySlug(). OSC provisions one CouchDB instance per tenant (ADR-003), so
+  // the lookup is inherently workspace-scoped: a Media ID minted in another
+  // workspace lives in another database and cannot be reached from here, which
+  // is what makes the route's 404 leak-free rather than conditional.
+  //
+  // The value is normalised to the canonical upper-case form first
+  // (normaliseMediaId, data/media-id.ts): the mirror is always canonical and a
+  // Mango `$eq` on a string is exact and case-sensitive, so a lower- or
+  // mixed-case input would otherwise miss. An input that is not a Media ID at
+  // all never reaches the database.
+  //
+  // Media IDs are unique within the database by construction (ADR-028 §5/§6), so
+  // at most one document matches and `limit: 1` costs nothing.
+  async getByMediaId(mediaId: string): Promise<Asset | undefined> {
+    const canonical = normaliseMediaId(mediaId);
+    if (!canonical) {
+      return undefined;
+    }
+    const couch = this.couchFor();
+    // Covering index for the equality lookup (ADR-028 §6.5). Best effort and
+    // never fatal: an equality `_find` works without it, and a database whose
+    // runtime credential cannot write design documents must still serve the
+    // read — the same contract couch-pipeline-repo.ts:289 declares its index
+    // under. `StackCouch.ensureIndex` memoises success AND failure per process
+    // (couchdb.ts:164), so this costs at most one `POST _index` per cooldown.
+    try {
+      await couch.ensureIndex(MEDIA_ID_LOOKUP_INDEX);
+    } catch {
+      // Swallowed on purpose: the equality query below needs no index.
+    }
+    const matches = await couch.find(
+      { resourceType: RESOURCE_TYPE, mediaId: { $eq: canonical } },
+      { limit: 1 }
+    );
     const doc = matches.find((d) => d.resourceType === RESOURCE_TYPE);
     if (!doc) {
       return undefined;

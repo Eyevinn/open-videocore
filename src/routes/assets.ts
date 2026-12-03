@@ -41,6 +41,13 @@ import {
   type SubtitleTrack,
   type VideoTrack
 } from '../data/asset-repo.js';
+// Media ID normalisation (ADR-028 §3.4, issue #1368). ONE definition of the
+// accepted inbound grammar — case-insensitive, hyphen-optional, Crockford
+// homoglyphs folded on the code half — shared by the `/by-media-id/:mediaId`
+// resolver route here and the exact-match search term in
+// src/data/search-repo.ts, so the two surfaces cannot drift on what counts as a
+// Media ID.
+import { normaliseMediaId } from '../data/media-id.js';
 // Per-asset retention window on the read contract (issue #1034). The projection
 // lives in ONE module shared with nothing else to re-derive: it reuses
 // archivedAtOf() (the purge sweep's own eligibility source) and the live
@@ -633,6 +640,32 @@ const externalIdParamsSchema = z.object({
     .describe(
       'Opaque foreign-key value in that system (UUID / numeric id / slug). ' +
         'Required, non-empty.'
+    )
+});
+
+// Media ID resolver path param (ADR-028 §6.6, issue #1368). Kept a plain
+// non-empty string rather than a `.regex(MEDIA_ID_PATTERN)`: the accepted wire
+// grammar is DELIBERATELY wider than the canonical stored form — case-insensitive
+// and hyphen-optional (ADR-028 §3.4) — so validation happens AFTER
+// `normaliseMediaId` in the handler, which is what lets `a7kd000001` be accepted
+// and `A7KD-000001` be what is matched. A pattern here would reject exactly the
+// inputs the contract promises to accept. The 400 for a genuinely malformed
+// value is raised by the handler with the `invalid_media_id` code.
+//
+// MAX LENGTH is a cheap denial-of-service bound, not a format rule: the
+// canonical form is 11 characters today and widens one character per decade of
+// asset volume (ADR-028 §3.3), so 64 leaves room for any real identifier while
+// refusing a megabyte of path.
+const mediaIdParamsSchema = z.object({
+  mediaId: z
+    .string()
+    .min(1)
+    .max(64)
+    .describe(
+      'Media ID of the asset: `<CODE>-<NUMBER>` (e.g. `A7KD-000001`). ' +
+        'Case-insensitive, and the hyphen may be omitted (`a7kd000001`); the ' +
+        'code half also folds the Crockford homoglyphs `I`/`L` to `1` and `O` ' +
+        'to `0`. Required, non-empty.'
     )
 });
 
@@ -5058,6 +5091,85 @@ export const assetsRouter: FastifyPluginAsync<AssetsRouterOptions> = async (fast
       // and docToAsset collapses an empty persisted array to undefined
       // (asset-document.ts:712-715).
       return reply.code(200).send(asset.externalIdentifiers ?? []);
+    }
+  );
+
+  // Media ID resolver route (ADR-028 D8/§6.6, issue #1368). Resolves the short,
+  // human-quotable `<CODE>-<NUMBER>` identifier — the one a customer reads off a
+  // purchase order or over the phone — to AT MOST ONE asset.
+  //
+  // A DEDICATED route, NOT an overload of `/:id`, for a concrete reason
+  // (ADR-028 §6.6): `/:id` tells an id from a slug purely by character set
+  // (resolveAsset below), and a lower-cased Media ID (`a7kd-000001`) is a
+  // structurally VALID slug — `slugify` passes it through unchanged — so a
+  // `/:id` fallback would silently shadow either a Media ID or a
+  // caller-supplied slug of that shape. Registered BEFORE the `/:id` param
+  // route so the static `/by-media-id` segment is never shadowed by the param,
+  // exactly as `/by-tams-address` and `/by-external-id/:namespace/:id` above.
+  //
+  // CASE-INSENSITIVE input, canonical upper-case storage: the param is run
+  // through `normaliseMediaId` (data/media-id.ts) first, which strips
+  // whitespace, upper-cases, folds the Crockford homoglyphs `I`/`L`->`1` and
+  // `O`->`0` on the code half, accepts the value with OR without the hyphen
+  // (the code is fixed-width, so the split is unambiguous) and then validates
+  // against `MEDIA_ID_PATTERN`. So `a7kd-000001`, `A7KD-000001`, `A7kd-000001`
+  // and `a7kd000001` all resolve the same asset.
+  //
+  // WORKSPACE-SCOPED, with no cross-workspace leak: resolution goes through
+  // `AssetRepository.getByMediaId`, and one workspace is one CouchDB database
+  // here (ADR-003 structural isolation, per-workspace-repos.ts), so a Media ID
+  // minted in another workspace is not reachable from this request at all. The
+  // 404 below is therefore the SAME answer for "no such Media ID" and "someone
+  // else's Media ID" — existence is never leaked by the status code or body.
+  //
+  // Error -> status mapping:
+  //   - a value that is not a Media ID after normalisation -> 400
+  //     `invalid_media_id` (a malformed identifier is a caller mistake, not a
+  //     miss, and it never reaches the database).
+  //   - a well-formed Media ID no asset in THIS workspace carries -> 404
+  //     `not_found`, the same envelope `/by-external-id` returns.
+  app.get(
+    '/by-media-id/:mediaId',
+    {
+      schema: {
+        summary: 'Resolve an asset by its Media ID',
+        description:
+          'Resolve a single asset by its Media ID (ADR-028) — the short, ' +
+          'human-quotable permanent identifier `<CODE>-<NUMBER>`, a ' +
+          'four-character workspace code (Crockford base32, no I/L/O/U) plus a ' +
+          'per-workspace running number zero-padded to six digits and widening ' +
+          'past 999999, so do not assume a fixed total length. Matching is ' +
+          'CASE-INSENSITIVE and the hyphen is optional: `A7KD-000001`, ' +
+          '`a7kd-000001` and `a7kd000001` all resolve the same asset, and the ' +
+          'code half additionally folds the Crockford homoglyphs `I`/`L` to `1` ' +
+          'and `O` to `0`. The lookup is scoped to the caller’s workspace, so ' +
+          'a Media ID belonging to another workspace is indistinguishable from ' +
+          'an unknown one: both answer 404 `not_found`. A value that is not a ' +
+          'Media ID at all is rejected with 400 `invalid_media_id`.',
+        params: mediaIdParamsSchema,
+        response: { 200: assetSchema, 400: errorSchema, 404: errorSchema }
+      }
+    },
+    async (request, reply) => {
+      const canonical = normaliseMediaId(request.params.mediaId);
+      if (!canonical) {
+        return reply.code(400).send({
+          error: 'invalid_media_id',
+          message:
+            `"${request.params.mediaId}" is not a Media ID. The format is ` +
+            '<CODE>-<NUMBER>: four Crockford base32 characters (0-9, A-Z ' +
+            'excluding I, L, O, U) then at least six digits, e.g. A7KD-000001. ' +
+            'Case does not matter and the hyphen may be omitted.'
+        });
+      }
+      const asset = await repo.getByMediaId(canonical);
+      if (!asset) {
+        // Unknown in this workspace OR owned by another workspace — the same
+        // 404, deliberately: the repository is scoped to this workspace's
+        // database, so the route cannot tell the two apart and must not try.
+        return reply.code(404).send({ error: 'not_found' });
+      }
+      return reply.code(200).send(withRetentionWindow(asset));
     }
   );
 

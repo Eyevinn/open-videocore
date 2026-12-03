@@ -10,6 +10,10 @@ import type { Asset, AssetStatus } from './asset-repo.js';
 import type { Collection } from './collection-repo.js';
 import { withinCreatedRange } from './created-range.js';
 import { isAcceptedUploadContentType, normaliseContentType } from './media-types.js';
+// Media ID normalisation (ADR-028 §3.4, issue #1368) — the SAME definition the
+// `/api/v1/assets/by-media-id/{mediaId}` resolver route uses, so an identifier
+// accepted by the lookup is accepted by search on identical terms.
+import { normaliseMediaId } from './media-id.js';
 
 export const DEFAULT_PAGE_SIZE = 20;
 export const MAX_PAGE_SIZE = 100;
@@ -43,6 +47,14 @@ export interface SearchQuery {
   // channel (issue #168 acceptance criterion).
   tamsFlowId?: string;
   tamsTimerange?: string;
+  // Media ID (ADR-028 D9/§6.7, issue #1368). EXACT-EQUALITY filter on the
+  // asset's `mediaId` — the same semantics `status` and `tamsTimerange` have,
+  // and deliberately NOT a substring match: a partial Media ID match would
+  // return the wrong asset for a near-miss identifier, and searching for a
+  // Media ID is a lookup. Already normalised to the canonical upper-case form by
+  // the route (normaliseMediaId, data/media-id.ts); the matcher normalises again
+  // defensively so a direct repository caller cannot get a false miss.
+  mediaId?: string;
   // Lifecycle status (issue #833). EXACT match on the asset's `status`, the
   // identical semantics `GET /api/v1/assets/` already has via
   // `ListOptions.status` (asset-repo.ts) -> `state` Mango mirror
@@ -136,7 +148,16 @@ export function collectionTags(collection: Collection): string[] {
 export function matchesCollectionQuery(collection: Collection, query: SearchQuery): boolean {
   // `status` joins the asset-only filters (issue #833): a collection has no
   // lifecycle state, so a query that asks for one is not asking for collections.
-  if (query.mimeType || query.tamsFlowId || query.tamsTimerange || query.status) {
+  // `mediaId` joins the asset-only filters (issue #1368): a Media ID identifies
+  // an ASSET (ADR-028), collections are never minted one, so a query that asks
+  // for one is not asking for collections.
+  if (
+    query.mimeType ||
+    query.tamsFlowId ||
+    query.tamsTimerange ||
+    query.status ||
+    query.mediaId
+  ) {
     return false;
   }
   // The created-at range (issue #833) is NOT asset-only — a collection carries a
@@ -339,6 +360,30 @@ export function assetTamsFlowIds(asset: Asset): string[] {
   return Array.isArray(ids) ? ids.filter((id): id is string => typeof id === 'string') : [];
 }
 
+// The canonical Media ID a free-text term addresses, or undefined when the term
+// is not a Media ID at all (ADR-028 §3.4, issue #1368).
+//
+// This is what makes `GET /api/v1/search/?q=A7KD-000001` answer with the asset:
+// `q` is otherwise a case-insensitive SUBSTRING match over name/description, and
+// a Media ID appears in neither. The term must normalise to a COMPLETE Media ID
+// — the match is exact equality on `mediaId`, never a partial or prefix match —
+// so a near-miss identifier returns nothing rather than someone else's asset
+// (the hazard ADR-028 §6.7 names when it rules out folding the Media ID into
+// free text as a substring). A term that is not a Media ID leaves `q` behaving
+// exactly as before.
+export function mediaIdSearchTerm(q: string | undefined): string | undefined {
+  return q === undefined ? undefined : normaliseMediaId(q);
+}
+
+// Exact Media ID equality against the asset, on canonical form (issue #1368).
+// Normalises the query side so a lower- or mixed-case value matches the stored
+// upper-case one; an asset with no `mediaId` (created before #1366, or not yet
+// backfilled) can never match.
+export function matchesMediaId(asset: Asset, value: string): boolean {
+  const canonical = normaliseMediaId(value);
+  return canonical !== undefined && asset.mediaId === canonical;
+}
+
 export function clampPage(page?: number): number {
   if (page === undefined || Number.isNaN(page)) {
     return 1;
@@ -364,6 +409,11 @@ export function matchesQuery(asset: Asset, query: SearchQuery): boolean {
   if (query.status && asset.status !== query.status) {
     return false;
   }
+  // Media ID exact-equality filter (ADR-028 D9, issue #1368), in the exact-filter
+  // tier beside `status` and independent of `q`.
+  if (query.mediaId && !matchesMediaId(asset, query.mediaId)) {
+    return false;
+  }
   if (!withinCreatedRange(asset.createdAt, query)) {
     return false;
   }
@@ -371,7 +421,14 @@ export function matchesQuery(asset: Asset, query: SearchQuery): boolean {
     const q = query.q.toLowerCase();
     const inName = asset.name.toLowerCase().includes(q);
     const inDescription = asset.description?.toLowerCase().includes(q) ?? false;
-    if (!inName && !inDescription) {
+    // A `q` that IS a complete Media ID also matches the asset carrying it
+    // (issue #1368), so `?q=A7KD-000001` — in any case, hyphen optional —
+    // answers with that asset. Exact equality only: the substring tier above
+    // covers name/description, and a partial Media ID deliberately matches
+    // nothing (ADR-028 §6.7).
+    const mediaIdTerm = mediaIdSearchTerm(query.q);
+    const isMediaIdHit = mediaIdTerm !== undefined && asset.mediaId === mediaIdTerm;
+    if (!inName && !inDescription && !isMediaIdHit) {
       return false;
     }
   }
