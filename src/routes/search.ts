@@ -1,6 +1,6 @@
 // Workspace-scoped search router (issue #10).
 //
-// GET /api/v1/search?q=&tags=&mimeType=&tamsFlowId=&tamsTimerange=&page=&pageSize=
+// GET /api/v1/search?q=&tags=&mimeType=&tamsFlowId=&tamsTimerange=&sort=&order=&page=&pageSize=
 // — full-text + metadata search over the caller's assets. Behind `authenticate`,
 // so each handler runs with a validated request.workspaceId and the search repo
 // scopes every query to that workspace. `tags` may be repeated or comma-separated.
@@ -44,6 +44,8 @@ import {
 } from '../data/created-range.js';
 import {
   MAX_PAGE_SIZE,
+  SEARCH_SORT_FIELDS,
+  SEARCH_SORT_ORDERS,
   isUnmatchableMimeTypeFilter,
   supportedMimeTypeFilters,
   type SearchRepository
@@ -293,6 +295,36 @@ const searchQuerySchema = z
     // repo call, matching the ADR-010 query contract.
     tamsFlowId: TamsFlowIdSchema.optional(),
     tamsTimerange: TamsTimerangeSchema.optional(),
+    // Server-side sort (issue #1356). Both enums are the SHARED definitions from
+    // data/search-repo.ts (SEARCH_SORT_FIELDS / SEARCH_SORT_ORDERS) — the same
+    // values the repository's comparator switches on — rather than a second list
+    // declared here, so the wire contract and the matcher cannot drift (the same
+    // choice `status` makes with ASSET_STATUSES). An unrecognised value fails
+    // schema validation at the boundary (400) before any repo call.
+    sort: z
+      .enum(SEARCH_SORT_FIELDS)
+      .optional()
+      .describe(
+        'Sort the asset hits server-side, across the whole matched set rather ' +
+          'than within the page in hand, so a page continues where the previous ' +
+          'one ended. `title` sorts on the canonical editorial title (the `name` ' +
+          'field) case-insensitively; `createdAt`/`updatedAt` on the ISO ' +
+          'timestamps; `duration` on the probe-extracted ' +
+          '`technicalMetadata.durationSeconds`. An asset with no extracted ' +
+          'duration sorts LAST in both directions — it is unknown, not zero. ' +
+          'Ties break on the asset id, so paging is stable and no asset can ' +
+          'appear on two pages. Omit the parameter to get the existing default ' +
+          'order, which is unchanged. Collection hits are unaffected and keep ' +
+          'their own ordering.'
+      ),
+    order: z
+      .enum(SEARCH_SORT_ORDERS)
+      .optional()
+      .describe(
+        'Direction of `sort`. Defaults per field: `desc` for `createdAt`, ' +
+          '`updatedAt` and `duration` (newest and longest first), `asc` for ' +
+          '`title` (A-Z). Ignored when `sort` is omitted.'
+      ),
     page: z.coerce.number().int().min(1).optional(),
     pageSize: z.coerce.number().int().min(1).max(MAX_PAGE_SIZE).optional()
   })
@@ -410,7 +442,16 @@ export const searchRouter: FastifyPluginAsync<SearchRouterOptions> = async (fast
           "asset. Matching is scoped to the caller's workspace, so a Media ID " +
           'minted in another workspace never appears in these results. An ' +
           'asset created before Media IDs existed carries none until the ' +
-          'backfill runs and cannot be found this way.',
+          'backfill runs and cannot be found this way. ' +
+          'SORTING (issue #1356): `sort` (`title` | `createdAt` | `updatedAt` | ' +
+          '`duration`) with `order` (`asc` | `desc`) orders the ASSET hits ' +
+          'server-side over the whole matched set before pagination, so ' +
+          '`?sort=title&order=asc&page=2` returns exactly the titles that follow ' +
+          'page 1 and no asset appears on two pages (ties break on the asset ' +
+          'id). `title` compares case-insensitively; an asset with no extracted ' +
+          'duration sorts last in both directions. Omitting `sort` leaves the ' +
+          'existing order untouched, and collection hits keep their own ' +
+          'placement either way.',
         querystring: searchQuerySchema,
         response: { 200: searchResultSchema, 400: errorSchema }
       }
@@ -426,6 +467,8 @@ export const searchRouter: FastifyPluginAsync<SearchRouterOptions> = async (fast
         to,
         tamsFlowId,
         tamsTimerange,
+        sort,
+        order,
         page,
         pageSize
       } = request.query;
@@ -485,6 +528,11 @@ export const searchRouter: FastifyPluginAsync<SearchRouterOptions> = async (fast
         ...created.range,
         tamsFlowId,
         tamsTimerange,
+        // Sort passed through as given (issue #1356); the repository resolves the
+        // per-field default direction (defaultSortOrder, data/search-repo.ts) so
+        // a direct repository caller gets the same defaults as an HTTP caller.
+        sort,
+        order,
         page,
         pageSize
       });

@@ -24,6 +24,7 @@ import {
   matchesCollectionQuery,
   matchesQuery,
   mediaIdSearchTerm,
+  sortAssetHits,
   toCollectionHit,
   type CollectionHit,
   type SearchQuery,
@@ -63,6 +64,17 @@ export class CouchSearchRepository implements SearchRepository {
       .filter((a) => matchesQuery(a, query))
       .sort((a, b) => a.createdAt.localeCompare(b.createdAt) || a.id.localeCompare(b.id));
 
+    // Optional server-side sort (issue #1356). Applied in-process, after the
+    // default createdAt/id ordering above and BEFORE the page slice, for the
+    // same reason `q` is applied in-process: the candidate set is already
+    // materialised here (one `_find` capped at MAX_LIMIT), so re-ordering it
+    // needs no `sort` clause on the Mango query and therefore no new index —
+    // CouchDB requires a matching index for every field in a Mango `sort`, and
+    // `sort=duration` would need one over the nested technical-metadata field
+    // that no deployment has. A no-op returning the same array when no `sort`
+    // was requested, so the default order is unchanged.
+    const ordered = sortAssetHits(matched, query);
+
     const start = (page - 1) * pageSize;
 
     // Collection projection (issue #561). Reuse the collection repo's list()
@@ -83,7 +95,7 @@ export class CouchSearchRepository implements SearchRepository {
     }
 
     return {
-      assets: matched.slice(start, start + pageSize),
+      assets: ordered.slice(start, start + pageSize),
       collections: collectionHits,
       total: matched.length,
       collectionTotal,

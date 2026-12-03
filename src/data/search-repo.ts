@@ -67,8 +67,123 @@ export interface SearchQuery {
   // to the whole matched set before the page slice, so it narrows `total` too.
   createdFrom?: string;
   createdTo?: string;
+  // Server-side sort of the ASSET hits (issue #1356). Absent means "unsorted":
+  // every backend keeps the order it produced before this field existed, so an
+  // existing caller sees byte-identical pages (backward compatible). When set,
+  // the sort is applied to the WHOLE matched set before the page slice — like
+  // every filter here — so page 2 continues page 1 instead of ordering a page
+  // in hand. Collection hits are NOT affected: they keep their existing
+  // createdAt/id placement (issue #1356: "collection hits keep their current
+  // placement").
+  sort?: SearchSortField;
+  // Direction of `sort`. Absent means the field's natural default
+  // (`defaultSortOrder`): descending for the time/duration fields (newest,
+  // longest first), ascending for the title. Ignored when `sort` is absent.
+  order?: SearchSortOrder;
   page?: number;
   pageSize?: number;
+}
+
+// Sortable asset fields (issue #1356). Each name maps to ONE field that already
+// exists on the Asset type (src/data/asset-repo.ts `Asset`), so nothing here
+// invents storage:
+//   - `title`    -> Asset.name          (asset-repo.ts Asset.name, the canonical
+//                                        editorial title persisted at
+//                                        `descriptive.title`)
+//   - `createdAt`-> Asset.createdAt     (asset-repo.ts:858)
+//   - `updatedAt`-> Asset.updatedAt     (asset-repo.ts:859)
+//   - `duration` -> Asset.technicalMetadata.durationSeconds
+//                                       (asset-repo.ts:375 TechnicalMetadata
+//                                        .durationSeconds)
+export const SEARCH_SORT_FIELDS = ['title', 'createdAt', 'updatedAt', 'duration'] as const;
+export type SearchSortField = (typeof SEARCH_SORT_FIELDS)[number];
+
+export const SEARCH_SORT_ORDERS = ['asc', 'desc'] as const;
+export type SearchSortOrder = (typeof SEARCH_SORT_ORDERS)[number];
+
+// The direction a field sorts in when the caller named a `sort` but no `order`
+// (issue #1356): `desc` for the dates and the duration — newest/longest first is
+// what an operator means by "sort by date" — and `asc` for the title, where A-Z
+// is the expected reading order.
+export function defaultSortOrder(field: SearchSortField): SearchSortOrder {
+  return field === 'title' ? 'asc' : 'desc';
+}
+
+// The duration a `sort=duration` compares on, or undefined when the asset has
+// none. Read defensively (and guarded against a non-finite value) because
+// `technicalMetadata` is optional AND nullable on the Asset type — an asset that
+// has not been probed, or whose probe failed (`technicalMetadataError`), simply
+// has no duration and sorts last in BOTH directions.
+export function assetSortDuration(asset: Asset): number | undefined {
+  const seconds = asset.technicalMetadata?.durationSeconds;
+  return typeof seconds === 'number' && Number.isFinite(seconds) ? seconds : undefined;
+}
+
+// Compare two assets on the named field in the named direction (issue #1356).
+//
+// Two rules make a paged sort usable:
+//   - MISSING VALUES SORT LAST IN BOTH DIRECTIONS. Only `duration` can be
+//     missing (name/createdAt/updatedAt are required on Asset), and an asset
+//     with no duration is not "zero seconds long" — it is unknown, so it is
+//     never allowed to lead an ascending page.
+//   - TIES BREAK ON ASSET ID, ALWAYS ASCENDING, regardless of `order`. The id is
+//     unique per workspace, so the total order is strict: no asset can shift
+//     between two equal-keyed neighbours across requests and appear on two pages
+//     (issue #1356 acceptance criterion 1). The tie-break direction is NOT
+//     flipped with `order` because its job is determinism, not presentation.
+export function compareAssetsBySort(
+  a: Asset,
+  b: Asset,
+  sort: SearchSortField,
+  order: SearchSortOrder
+): number {
+  const direction = order === 'asc' ? 1 : -1;
+  let primary = 0;
+  if (sort === 'duration') {
+    const da = assetSortDuration(a);
+    const db = assetSortDuration(b);
+    if (da === undefined || db === undefined) {
+      // Absent-last, evaluated BEFORE `direction` is applied so it holds for
+      // `asc` and `desc` alike. Both absent falls through to the id tie-break.
+      if (da !== undefined) return -1;
+      if (db !== undefined) return 1;
+      primary = 0;
+    } else {
+      primary = da === db ? 0 : da < db ? -1 : 1;
+    }
+  } else if (sort === 'title') {
+    // Case-insensitive (issue #1356): "apple" sorts beside "Apple", not after
+    // "Zebra" the way a raw code-unit comparison would order it.
+    primary = a.name.toLowerCase().localeCompare(b.name.toLowerCase(), 'en');
+  } else {
+    // ISO-8601 UTC instants, so lexicographic order IS chronological order —
+    // the same comparison the existing default ordering makes
+    // (couch-search-repo.ts `a.createdAt.localeCompare(b.createdAt)`).
+    const va = sort === 'createdAt' ? a.createdAt : a.updatedAt;
+    const vb = sort === 'createdAt' ? b.createdAt : b.updatedAt;
+    primary = va.localeCompare(vb);
+  }
+  if (primary !== 0) {
+    return primary * direction;
+  }
+  return a.id.localeCompare(b.id);
+}
+
+// Apply the requested sort to a matched asset set (issue #1356). Shared by both
+// SearchRepository implementations (inmemory-search-repo.ts,
+// couch-search-repo.ts) so the order a caller gets does not depend on the
+// backend — the same reason `matchesQuery` is shared.
+//
+// With no `sort` the input order is returned UNCHANGED (and the array is not
+// copied), which is what keeps the default response byte-identical to the
+// pre-#1356 behaviour.
+export function sortAssetHits(assets: Asset[], query: SearchQuery): Asset[] {
+  const sort = query.sort;
+  if (!sort) {
+    return assets;
+  }
+  const order = query.order ?? defaultSortOrder(sort);
+  return [...assets].sort((a, b) => compareAssetsBySort(a, b, sort, order));
 }
 
 // A collection projected into the search surface (issue #561). Mirrors the
