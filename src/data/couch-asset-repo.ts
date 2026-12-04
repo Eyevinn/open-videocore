@@ -31,6 +31,7 @@ import {
   type ExternalIdentifier,
   type ListOptions,
   type ListResult,
+  type MediaIdAssignment,
   type RehydratePhase,
   type SetDeleteLockInput,
   type StorageByteClass,
@@ -68,6 +69,7 @@ import {
   toTombstoneDocument
 } from './asset-tombstone.js';
 import {
+  isUpdateConflict,
   updateWithRetry,
   type MangoIndexDef,
   type StoredDoc,
@@ -90,6 +92,22 @@ export const MEDIA_ID_LOOKUP_INDEX: MangoIndexDef = {
   name: 'assets-by-media-id',
   fields: ['resourceType', 'mediaId']
 };
+
+// Write attempts for the Media ID backfill's conditional put (issue #1367).
+// Only an `isUpdateConflict` 409 is retried, and each retry RE-READS and may
+// abandon the write (see assignMediaIdIfMissing), so the budget only has to
+// cover a handful of writers racing one asset document — unlike the number
+// allocator's 128 (MEDIA_NUMBER_MAX_ATTEMPTS), which races every concurrent
+// create in the workspace on ONE counter document.
+export const MEDIA_ID_BACKFILL_WRITE_ATTEMPTS = 8;
+
+// Base backoff before a retried conditional put, grown linearly per attempt —
+// the same shape updateWithRetry applies (couchdb.ts DEFAULT_BACKOFF_MS = 25).
+export const MEDIA_ID_BACKFILL_BACKOFF_MS = 25;
+
+function sleepMs(ms: number): Promise<void> {
+  return new Promise((resolve) => setTimeout(resolve, ms));
+}
 
 // A factory returning the stack's StackCouch, reusing one shared CouchDB
 // connection (nano ServerScope).
@@ -244,6 +262,78 @@ export class CouchAssetRepository implements AssetRepository {
       return undefined;
     }
     return fromDoc(doc);
+  }
+
+  // Backfill one asset's Media ID (ADR-028, issue #1367).
+  //
+  // Reuses the live minting path verbatim — `mintMediaId(couch)`
+  // (data/media-id.ts), the same write-once per-workspace code claim and the
+  // same monotonic number counter `create()` above allocates from — so there is
+  // exactly ONE mechanism and a backfilled identifier cannot collide with a
+  // minted one. One CouchDB database is one workspace here (ADR-028 §2), so the
+  // code and counter this resolves are this workspace's.
+  //
+  // ORDER OF OPERATIONS, and why it is not `updateWithRetry`:
+  //   1. Read the document. Absent or not an asset (e.g. a purged tombstone,
+  //      which carries ASSET_TOMBSTONE_TYPE) -> `not-found`, no mint.
+  //   2. Already carries `administrative.mediaId` -> `already-set`, returning
+  //      BEFORE `mintMediaId`, so no number is allocated and the counter does
+  //      not move. This is the branch a re-run takes for every asset, and it is
+  //      what makes a second run cost nothing but reads.
+  //   3. Mint ONCE, then write under the `_rev` read in the same attempt.
+  //
+  // `updateWithRetry` (couchdb.ts) cannot express step 3's guard: its `patchFn`
+  // must return a body to put, so it has no way to ABANDON the write after
+  // re-reading. This loop needs exactly that — on a conflict it re-reads and, if
+  // a concurrent writer (a live create, or another backfill worker) has since
+  // assigned a Media ID, it keeps THAT value and writes nothing. Hence the
+  // explicit loop, which otherwise follows updateWithRetry's shape: carry the
+  // just-read `_rev`, retry only `isUpdateConflict`, bounded attempts, growing
+  // backoff. The already-minted number is reused across attempts rather than
+  // re-minted, so a conflict costs no numbers.
+  //
+  // A number minted and then abandoned leaves a GAP in the sequence. ADR-028
+  // §6.4 puts gaps in contract and reuse out of it, so losing the race is a
+  // skipped number, never a duplicate identifier.
+  async assignMediaIdIfMissing(id: string): Promise<MediaIdAssignment> {
+    const couch = this.couchFor();
+    const preflight = await couch.get(id);
+    if (!preflight || preflight.resourceType !== RESOURCE_TYPE) {
+      return { outcome: 'not-found' };
+    }
+    const existing = fromDoc(preflight).mediaId;
+    if (existing) {
+      return { outcome: 'already-set', mediaId: existing };
+    }
+
+    const mediaId = await mintMediaId(couch);
+
+    let current: StoredDoc | undefined = preflight;
+    for (let attempt = 1; attempt <= MEDIA_ID_BACKFILL_WRITE_ATTEMPTS; attempt += 1) {
+      if (!current || current.resourceType !== RESOURCE_TYPE) {
+        // The document vanished (or was replaced by a tombstone) between the
+        // preflight read and this attempt. Not a conflict to retry.
+        return { outcome: 'not-found' };
+      }
+      const asset = fromDoc(current);
+      if (asset.mediaId) {
+        // Lost the race. Never overwrite, never reissue: the winner's value
+        // stands and the number minted above is left as a gap.
+        return { outcome: 'already-set', mediaId: asset.mediaId };
+      }
+      try {
+        await couch.put(id, { ...toDoc({ ...asset, mediaId }), _rev: current._rev });
+        return { outcome: 'assigned', mediaId };
+      } catch (err) {
+        if (!isUpdateConflict(err) || attempt === MEDIA_ID_BACKFILL_WRITE_ATTEMPTS) {
+          throw err;
+        }
+        await sleepMs(MEDIA_ID_BACKFILL_BACKOFF_MS * attempt);
+        current = await couch.get(id);
+      }
+    }
+    // Unreachable: the loop above either returns or throws on the last attempt.
+    return { outcome: 'not-found' };
   }
 
   // Resolve by external identifier (issue #576, ADR-019). The persisted document
