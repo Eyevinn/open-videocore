@@ -1185,6 +1185,19 @@ export function isUlid(value: string): boolean {
   return ULID_PATTERN.test(value);
 }
 
+// Result of `AssetRepository.assignMediaIdIfMissing` (ADR-028, issue #1367).
+//
+// Three outcomes, deliberately distinct so a backfill run can report what it
+// did without re-reading anything:
+//   * `assigned`    — this call allocated a number and persisted the Media ID.
+//   * `already-set`  — the asset already had one; nothing written, no number
+//                      allocated (so the counter did not move).
+//   * `not-found`    — unknown id (or a purged tombstone): nothing to assign.
+export type MediaIdAssignment =
+  | { outcome: 'assigned'; mediaId: string }
+  | { outcome: 'already-set'; mediaId: string }
+  | { outcome: 'not-found' };
+
 export interface AssetRepository {
   create(input: CreateAssetInput): Promise<Asset>;
   get(id: string): Promise<Asset | undefined>;
@@ -1225,6 +1238,32 @@ export interface AssetRepository {
   // top-level `mediaId` mirror written by `toDoc` (couch-asset-repo.ts),
   // exactly as getBySlug queries the `slug` mirror.
   getByMediaId(mediaId: string): Promise<Asset | undefined>;
+  // Mint and persist a Media ID for ONE asset that does not have one yet
+  // (ADR-028, issue #1367 — the backfill of assets created before #1366).
+  //
+  // This is the DEDICATED system write seam for `administrative.mediaId` on an
+  // EXISTING asset, mirroring setDeleteLock / setStorageTier / attachExternalId:
+  // `mediaId` is read-only on the API and absent from `UpdateAssetInput`, so the
+  // editorial patch path cannot and must not carry it.
+  //
+  // It uses the SAME registry and counter as live minting (`mintMediaId`,
+  // data/media-id.ts) — the per-workspace code claim and the monotonic number
+  // counter — so a backfilled identifier is indistinguishable from a minted one
+  // and can never collide with one.
+  //
+  // CONTRACT, which is what makes the backfill idempotent and re-runnable:
+  //   * `already-set` — the asset ALREADY carries a Media ID. Nothing is
+  //     written, and NO number is allocated, so the counter does not move. This
+  //     is the branch every asset takes on a second run.
+  //   * `assigned` — the asset had none, a number was allocated, and the value
+  //     was persisted. Returns the value written.
+  //   * `not-found` — no such asset (unknown id, or a purged tombstone), so
+  //     there is nothing to assign.
+  // An existing Media ID is NEVER overwritten or reissued, including when a
+  // concurrent writer (a live create, or a second backfill worker) assigns one
+  // between this call's read and its write: the loser keeps the winner's value
+  // and reports `already-set`.
+  assignMediaIdIfMissing(id: string): Promise<MediaIdAssignment>;
   // Attach or change an upstream external identifier on an asset (issue #577,
   // ADR-019). This is the DEDICATED system write path for the
   // `administrative.externalIdentifiers` set — distinct from `update()` (the
@@ -1995,6 +2034,42 @@ export class InMemoryAssetRepository implements AssetRepository {
       }
     }
     return undefined;
+  }
+
+  // Backfill one asset's Media ID (ADR-028, issue #1367). Uses the SAME
+  // in-process minter live creates use (`this.mediaIds`), so a backfilled
+  // identifier shares the workspace code and the monotonic counter with every
+  // minted one and cannot collide with a later create.
+  //
+  // The "already has one" check comes BEFORE the mint, which is what keeps a
+  // re-run free: on a second pass every asset short-circuits here, so
+  // `InMemoryMediaIdMinter.mint()` is never called and the counter does not
+  // advance. An existing value is never overwritten.
+  async assignMediaIdIfMissing(id: string): Promise<MediaIdAssignment> {
+    const existing = this.store.get(id);
+    if (!existing) {
+      // Unknown id, or a purged asset (tombstones live in `this.tombstones`,
+      // never in `store`): nothing to assign.
+      return { outcome: 'not-found' };
+    }
+    if (existing.mediaId) {
+      return { outcome: 'already-set', mediaId: existing.mediaId };
+    }
+    const mediaId = this.mediaIds.mint();
+    // Re-read before writing. This store is single-threaded, but an `await` in
+    // a caller's loop can still interleave another repository call, and the
+    // no-overwrite guarantee is a property of this method rather than of its
+    // callers — so a value that appeared in the meantime wins and the number
+    // minted here is simply skipped (a gap is in contract, reuse is not).
+    const current = this.store.get(id);
+    if (!current) {
+      return { outcome: 'not-found' };
+    }
+    if (current.mediaId) {
+      return { outcome: 'already-set', mediaId: current.mediaId };
+    }
+    this.store.set(id, { ...current, mediaId });
+    return { outcome: 'assigned', mediaId };
   }
 
   // Resolve by external identifier (issue #576, ADR-019). Scans this store, which

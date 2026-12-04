@@ -143,6 +143,9 @@ import {
   PerWorkspaceCommentRepository,
   PerWorkspacePipelineRepository
 } from './data/per-workspace-repos.js';
+// Media ID backfill startup migration (issue #1367), OFF by default behind
+// MEDIA_ID_BACKFILL_ENABLED.
+import { runMediaIdBackfillOnStartup } from './data/media-id-backfill.js';
 import { adminRouter } from './routes/admin.js';
 import { scalerRouter } from './routes/scaler.js';
 import { usageRouter } from './routes/usage.js';
@@ -3756,6 +3759,29 @@ if (routeDumpPath) {
   await app.close();
   process.exit(0);
 }
+
+// Media ID backfill (issue #1367, ADR-028) — a startup migration that is OFF by
+// default behind `MEDIA_ID_BACKFILL_ENABLED` (BACKFILL_FLAG,
+// data/media-id-backfill.ts). With the flag unset — every existing deployment —
+// `runMediaIdBackfillOnStartup` returns immediately having read and written
+// nothing. With it set to `true` it walks each provisioned workspace and assigns
+// a Media ID, in creation (ULID) order, to the assets created before minting
+// existed, using the SAME registry and counter as live minting.
+//
+// Placed AFTER app.listen and the route dump, and deliberately NOT awaited: the
+// walk is proportional to the asset count, and nothing about serving requests
+// depends on it. A create racing the migration is safe by construction — the
+// assignment never overwrites an existing Media ID (ADR-028 §6.4) — so there is
+// no reason to hold readiness. It is idempotent and resumable, so a restart
+// mid-run simply continues where it left off; a failure is logged, never fatal.
+void runMediaIdBackfillOnStartup({
+  resolver: stackResolver,
+  logger: {
+    info: (...args: unknown[]) => app.log.info({ args }, 'media-id-backfill'),
+    warn: (...args: unknown[]) => app.log.warn({ args }, 'media-id-backfill'),
+    error: (...args: unknown[]) => app.log.error({ args }, 'media-id-backfill')
+  }
+}).catch((err) => app.log.error({ err }, 'media-id-backfill: startup migration failed'));
 
 // Boot-time reachability self-check for the local Encore profiles index (#284).
 // The server is now listening and every router (incl. profilesRouter) is
