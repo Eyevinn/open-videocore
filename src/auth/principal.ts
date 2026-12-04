@@ -215,11 +215,30 @@ export interface ActingPrincipal {
 export type ActingPrincipalRequest = Pick<FastifyRequest, 'headers'> &
   Partial<Pick<FastifyRequest, 'principal'>>;
 
+// A repeated `X-User-Id` does NOT reach us as an array. Node's HTTP parser
+// concatenates duplicate occurrences of a non-special header into ONE string
+// joined with `", "` (node:http `IncomingMessage.headers`; only the documented
+// special-cased headers — `set-cookie` as an array, `host`/`authorization` and
+// friends as first-wins — behave otherwise). Verified against this exact server:
+// two `X-User-Id` lines over a real socket arrive as
+// `'real-user@example.test, attacker-injected'`, and Fastify's `inject` joins an
+// array-valued header into `'a,b'`.
+//
+// So a separator check on the STRING is the check that actually runs: without
+// it, a smuggled second value would be accepted verbatim as the acting
+// principal — failing OPEN. We reject any comma (the join character) and any
+// whitespace INSIDE the value. A legitimate identifier — an opaque id, a uuid,
+// an email-shaped subject — contains neither; a joined pair always contains at
+// least the comma.
+const USER_ID_SEPARATORS = /[,\s]/;
+
 // Validate a raw `X-User-Id` header value (issue #1361): a single, non-empty,
-// bounded string with no control characters. A repeated header (array) is
-// invalid for the same reason resolvePrincipalRole rejects one: the trusted
-// fronting layer sets a single value, so multiple values are an anomaly we do
-// not pick from.
+// bounded string with no control characters and no embedded separator. The
+// `string[]` guard stays as belt-and-braces: it is the declared Fastify header
+// type, and a non-HTTP caller (a unit test, or any future code constructing a
+// request shape by hand) can still present one. Multiple values are an anomaly
+// we do not pick from, in EITHER representation — the trusted fronting layer
+// sets exactly one, the same reason resolvePrincipalRole rejects a repeat.
 function isValidUserId(raw: string | string[] | undefined): raw is string {
   if (typeof raw !== 'string') {
     return false;
@@ -230,7 +249,14 @@ function isValidUserId(raw: string | string[] | undefined): raw is string {
   if (CONTROL_CHARACTERS.test(raw)) {
     return false;
   }
-  return raw.trim().length > 0;
+  // Surrounding whitespace is still tolerated and trimmed (the fronting layer
+  // may pad the value); it is whitespace WITHIN the identifier that marks a
+  // joined or otherwise malformed value.
+  const trimmed = raw.trim();
+  if (trimmed.length === 0) {
+    return false;
+  }
+  return !USER_ID_SEPARATORS.test(trimmed);
 }
 
 // THE helper route handlers call to learn who to attribute a request to

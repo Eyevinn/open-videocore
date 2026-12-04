@@ -24,6 +24,9 @@
 
 import { describe, it, expect } from 'vitest';
 import Fastify, { type FastifyInstance } from 'fastify';
+// A duplicate header can only be sent over a real socket (see the last describe
+// block): `inject` does not reproduce the HTTP parser's join.
+import { request as httpRequest } from 'node:http';
 
 import {
   getActingPrincipal,
@@ -196,6 +199,102 @@ describe('getActingPrincipal — an invalid header value is IGNORED, never a 400
     expect(res.json()['id']).toBe(AUTHENTICATED_ID);
     expect(res.json()['source']).toBe('invalid-user-id-header');
     await app.close();
+  });
+});
+
+describe('getActingPrincipal — a duplicate header is rejected as one joined value (#1378 review)', () => {
+  // WHY a real socket and not `app.inject`: a repeated header never reaches a
+  // handler as `string[]`. Node's HTTP parser concatenates duplicate
+  // occurrences of a non-special header into ONE string joined with `", "`
+  // (node:http `IncomingMessage.headers`), and `inject` with an array-valued
+  // header takes a third path again (it joins to `'a,b'`). Both are strings, so
+  // only a check on the string form actually runs — the array guard alone would
+  // let a smuggled second value through as the acting principal.
+
+  // One app bound to loopback, so the request crosses the real parser
+  // (pattern: test/drm-cpix-provider.test.ts:142-147).
+  async function listening(): Promise<{ app: FastifyInstance; baseUrl: string }> {
+    const app = await buildApp(true);
+    await app.listen({ host: '127.0.0.1', port: 0 });
+    const address = app.server.address();
+    if (address === null || typeof address === 'string') throw new Error('test app did not bind a port');
+    return { app, baseUrl: `http://127.0.0.1:${address.port}` };
+  }
+
+  // An array header value here emits one header LINE per entry on the wire,
+  // which is exactly "sent more than once".
+  function get(baseUrl: string, headers: Record<string, string | string[]>): Promise<string> {
+    return new Promise((resolve, reject) => {
+      const request = httpRequest(`${baseUrl}/acting`, { method: 'GET', headers }, (response) => {
+        let body = '';
+        response.setEncoding('utf8');
+        response.on('data', (chunk: string) => {
+          body += chunk;
+        });
+        response.on('end', () => resolve(body));
+      });
+      request.on('error', reject);
+      request.end();
+    });
+  }
+
+  it('end to end: X-User-Id sent twice over HTTP ⇒ source "invalid-user-id-header"', async () => {
+    const { app, baseUrl } = await listening();
+    try {
+      const body = JSON.parse(
+        await get(baseUrl, {
+          [ROLE_HEADER]: 'editor',
+          [USER_ID_HEADER]: ['real-user@example.test', 'attacker-injected']
+        })
+      );
+      // The parser handed the handler both values joined into one string...
+      expect(body['rawHeader']).toBe('real-user@example.test, attacker-injected');
+      // ...and NEITHER of them became the acting principal.
+      expect(body['source']).toBe('invalid-user-id-header');
+      expect(body['id']).toBe(AUTHENTICATED_ID);
+      expect(body['id']).not.toContain('attacker-injected');
+    } finally {
+      await app.close();
+    }
+  });
+
+  it('end to end: a single valid X-User-Id over the same real HTTP path is still honoured', async () => {
+    const { app, baseUrl } = await listening();
+    try {
+      const body = JSON.parse(
+        await get(baseUrl, { [ROLE_HEADER]: 'editor', [USER_ID_HEADER]: 'real-user@example.test' })
+      );
+      expect(body['id']).toBe('real-user@example.test');
+      expect(body['source']).toBe('user-id-header');
+    } finally {
+      await app.close();
+    }
+  });
+
+  // The same joined shapes, straight at the helper: these are the strings the
+  // three transports above actually produce.
+  const joined: Array<[string, string]> = [
+    ['the parser join, ", "', 'real-user@example.test, attacker-injected'],
+    ['a bare comma join', 'user-a,user-b'],
+    ['a trailing empty occurrence', 'real-user@example.test, '],
+    ['a leading empty occurrence', ', attacker-injected'],
+    ['internal whitespace with no comma', 'real-user attacker'],
+    ['an internal tab', 'user-a\tuser-b'],
+    ['an internal non-breaking space', 'user-a user-b']
+  ];
+
+  it.each(joined)('%s ⇒ ignored, source "invalid-user-id-header"', (_label, value) => {
+    const acting = getActingPrincipal(requestWith({ [USER_ID_HEADER]: value }));
+    expect(acting.source).toBe('invalid-user-id-header');
+    expect(acting.id).toBe(AUTHENTICATED_ID);
+  });
+
+  it('keeps honouring an identifier whose punctuation is not a separator', () => {
+    for (const value of ['user-42', 'alice@example.test', 'Mixed.Case-Id', 'ns:sub/42', 'a_b+c=']) {
+      const acting = getActingPrincipal(requestWith({ [USER_ID_HEADER]: value }));
+      expect(acting.id).toBe(value);
+      expect(acting.source).toBe('user-id-header');
+    }
   });
 });
 
