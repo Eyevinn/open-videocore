@@ -594,11 +594,19 @@ const createdBySchema = z
   .default(null)
   .describe(
     'Who created the asset, captured once at creation time alongside ' +
-      '`createdAt`. `null` when no creator was recorded — an asset created ' +
-      'before this field existed, or created on a path with no resolvable ' +
-      'principal. IMMUTABLE: a `createdBy` member sent in a `PATCH ' +
-      '/api/v1/assets/{id}` body is IGNORED (silently stripped by the request ' +
-      'body schema, never a 4xx) and the stored value never changes.'
+      '`createdAt`. `null` means no creator was recorded, which on its own ' +
+      'does NOT mean the asset was created anonymously. Three cases read ' +
+      '`null`: an asset created before this field existed; an asset created on ' +
+      'a path with no resolvable principal; and an asset created through an ' +
+      'asset-creating path that does not record a creator yet. `POST ' +
+      '/api/v1/assets` is the only path that records one today — ingest by URL ' +
+      '(`POST /api/v1/assets/ingest-url`), watch-folder ingest and the ' +
+      'compatibility encode route (`POST /encoreJobs`) still create assets ' +
+      'with `createdBy: null` even for an authenticated caller, so do not read ' +
+      '`null` as "legacy" or as "no principal was available". IMMUTABLE: a ' +
+      '`createdBy` member sent in a `PATCH /api/v1/assets/{id}` body is ' +
+      'IGNORED (silently stripped by the request body schema, never a 4xx) and ' +
+      'the stored value never changes.'
   );
 
 // Media ID is deliberately NOT a member of this schema (ADR-028 D7, issue

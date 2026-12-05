@@ -176,10 +176,15 @@ const assetSchema = z.object({
     .nullable()
     .default(null)
     .describe(
-      'Who created the asset, captured once at creation time. `null` when no ' +
-        'creator was recorded — an asset created before this field existed, or ' +
-        'created on a path with no resolvable principal. Immutable and ' +
-        'read-only; it cannot be set through any search or update parameter.'
+      'Who created the asset, captured once at creation time. `null` means no ' +
+        'creator was recorded, and on its own does NOT mean the asset was ' +
+        'created anonymously: an asset created before this field existed reads ' +
+        '`null`, so does an asset created on a path with no resolvable ' +
+        'principal, and so does an asset created through a path that does not ' +
+        'record a creator yet (today every asset-creating path except `POST ' +
+        '/api/v1/assets` — ingest by URL, watch-folder ingest and the ' +
+        'compatibility encode route). Immutable and read-only; it cannot be set ' +
+        'through any search or update parameter.'
     ),
   updatedAt: z.string()
 });
