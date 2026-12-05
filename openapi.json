@@ -2599,6 +2599,26 @@
                     "createdAt": {
                       "type": "string"
                     },
+                    "createdBy": {
+                      "type": "object",
+                      "properties": {
+                        "id": {
+                          "type": "string",
+                          "description": "Identifier of the principal that created the asset: the end-user id a trusted service caller forwarded, or the deployment principal that authenticated the create request."
+                        },
+                        "name": {
+                          "type": "string",
+                          "description": "Display name of that principal, as supplied at creation time. Decoration only \u2014 never an identity \u2014 and omitted when no name was supplied or the supplied one was not trustworthy."
+                        }
+                      },
+                      "required": [
+                        "id"
+                      ],
+                      "additionalProperties": false,
+                      "nullable": true,
+                      "default": null,
+                      "description": "Who created the asset, captured once at creation time alongside `createdAt`. `null` means no creator was recorded, which on its own does NOT mean the asset was created anonymously. Three cases read `null`: an asset created before this field existed; an asset created on a path with no resolvable principal; and an asset created through an asset-creating path that does not record a creator yet. `POST /api/v1/assets` is the only path that records one today \u2014 ingest by URL (`POST /api/v1/assets/ingest-url`), watch-folder ingest, the child assets created by `POST /api/v1/assets/{id}/clip` and `POST /api/v1/assets/{id}/export`, and the compatibility encode route (`POST /api/v1/encore/encoreJobs`) all still create assets with `createdBy: null` even for an authenticated caller, so do not read `null` as \"legacy\" or as \"no principal was available\". IMMUTABLE: a `createdBy` member sent in a `PATCH /api/v1/assets/{id}` body is IGNORED (silently stripped by the request body schema, never a 4xx) and the stored value never changes."
+                    },
                     "updatedAt": {
                       "type": "string"
                     }
@@ -3193,6 +3213,26 @@
                           },
                           "createdAt": {
                             "type": "string"
+                          },
+                          "createdBy": {
+                            "type": "object",
+                            "properties": {
+                              "id": {
+                                "type": "string",
+                                "description": "Identifier of the principal that created the asset: the end-user id a trusted service caller forwarded, or the deployment principal that authenticated the create request."
+                              },
+                              "name": {
+                                "type": "string",
+                                "description": "Display name of that principal, as supplied at creation time. Decoration only \u2014 never an identity \u2014 and omitted when no name was supplied or the supplied one was not trustworthy."
+                              }
+                            },
+                            "required": [
+                              "id"
+                            ],
+                            "additionalProperties": false,
+                            "nullable": true,
+                            "default": null,
+                            "description": "Who created the asset, captured once at creation time alongside `createdAt`. `null` means no creator was recorded, which on its own does NOT mean the asset was created anonymously. Three cases read `null`: an asset created before this field existed; an asset created on a path with no resolvable principal; and an asset created through an asset-creating path that does not record a creator yet. `POST /api/v1/assets` is the only path that records one today \u2014 ingest by URL (`POST /api/v1/assets/ingest-url`), watch-folder ingest, the child assets created by `POST /api/v1/assets/{id}/clip` and `POST /api/v1/assets/{id}/export`, and the compatibility encode route (`POST /api/v1/encore/encoreJobs`) all still create assets with `createdBy: null` even for an authenticated caller, so do not read `null` as \"legacy\" or as \"no principal was available\". IMMUTABLE: a `createdBy` member sent in a `PATCH /api/v1/assets/{id}` body is IGNORED (silently stripped by the request body schema, never a 4xx) and the stored value never changes."
                           },
                           "updatedAt": {
                             "type": "string"
@@ -3932,6 +3972,26 @@
                           "createdAt": {
                             "type": "string"
                           },
+                          "createdBy": {
+                            "type": "object",
+                            "properties": {
+                              "id": {
+                                "type": "string",
+                                "description": "Identifier of the principal that created the asset: the end-user id a trusted service caller forwarded, or the deployment principal that authenticated the create request."
+                              },
+                              "name": {
+                                "type": "string",
+                                "description": "Display name of that principal, as supplied at creation time. Decoration only \u2014 never an identity \u2014 and omitted when no name was supplied or the supplied one was not trustworthy."
+                              }
+                            },
+                            "required": [
+                              "id"
+                            ],
+                            "additionalProperties": false,
+                            "nullable": true,
+                            "default": null,
+                            "description": "Who created the asset, captured once at creation time alongside `createdAt`. `null` means no creator was recorded, which on its own does NOT mean the asset was created anonymously. Three cases read `null`: an asset created before this field existed; an asset created on a path with no resolvable principal; and an asset created through an asset-creating path that does not record a creator yet. `POST /api/v1/assets` is the only path that records one today \u2014 ingest by URL (`POST /api/v1/assets/ingest-url`), watch-folder ingest, the child assets created by `POST /api/v1/assets/{id}/clip` and `POST /api/v1/assets/{id}/export`, and the compatibility encode route (`POST /api/v1/encore/encoreJobs`) all still create assets with `createdBy: null` even for an authenticated caller, so do not read `null` as \"legacy\" or as \"no principal was available\". IMMUTABLE: a `createdBy` member sent in a `PATCH /api/v1/assets/{id}` body is IGNORED (silently stripped by the request body schema, never a 4xx) and the stored value never changes."
+                          },
                           "updatedAt": {
                             "type": "string"
                           }
@@ -4492,6 +4552,26 @@
                           },
                           "createdAt": {
                             "type": "string"
+                          },
+                          "createdBy": {
+                            "type": "object",
+                            "properties": {
+                              "id": {
+                                "type": "string",
+                                "description": "Identifier of the principal that created the asset: the end-user id a trusted service caller forwarded, or the deployment principal that authenticated the create request."
+                              },
+                              "name": {
+                                "type": "string",
+                                "description": "Display name of that principal, as supplied at creation time. Decoration only \u2014 never an identity \u2014 and omitted when no name was supplied or the supplied one was not trustworthy."
+                              }
+                            },
+                            "required": [
+                              "id"
+                            ],
+                            "additionalProperties": false,
+                            "nullable": true,
+                            "default": null,
+                            "description": "Who created the asset, captured once at creation time alongside `createdAt`. `null` means no creator was recorded, which on its own does NOT mean the asset was created anonymously. Three cases read `null`: an asset created before this field existed; an asset created on a path with no resolvable principal; and an asset created through an asset-creating path that does not record a creator yet. `POST /api/v1/assets` is the only path that records one today \u2014 ingest by URL (`POST /api/v1/assets/ingest-url`), watch-folder ingest, the child assets created by `POST /api/v1/assets/{id}/clip` and `POST /api/v1/assets/{id}/export`, and the compatibility encode route (`POST /api/v1/encore/encoreJobs`) all still create assets with `createdBy: null` even for an authenticated caller, so do not read `null` as \"legacy\" or as \"no principal was available\". IMMUTABLE: a `createdBy` member sent in a `PATCH /api/v1/assets/{id}` body is IGNORED (silently stripped by the request body schema, never a 4xx) and the stored value never changes."
                           },
                           "updatedAt": {
                             "type": "string"
@@ -5129,6 +5209,26 @@
                     "createdAt": {
                       "type": "string"
                     },
+                    "createdBy": {
+                      "type": "object",
+                      "properties": {
+                        "id": {
+                          "type": "string",
+                          "description": "Identifier of the principal that created the asset: the end-user id a trusted service caller forwarded, or the deployment principal that authenticated the create request."
+                        },
+                        "name": {
+                          "type": "string",
+                          "description": "Display name of that principal, as supplied at creation time. Decoration only \u2014 never an identity \u2014 and omitted when no name was supplied or the supplied one was not trustworthy."
+                        }
+                      },
+                      "required": [
+                        "id"
+                      ],
+                      "additionalProperties": false,
+                      "nullable": true,
+                      "default": null,
+                      "description": "Who created the asset, captured once at creation time alongside `createdAt`. `null` means no creator was recorded, which on its own does NOT mean the asset was created anonymously. Three cases read `null`: an asset created before this field existed; an asset created on a path with no resolvable principal; and an asset created through an asset-creating path that does not record a creator yet. `POST /api/v1/assets` is the only path that records one today \u2014 ingest by URL (`POST /api/v1/assets/ingest-url`), watch-folder ingest, the child assets created by `POST /api/v1/assets/{id}/clip` and `POST /api/v1/assets/{id}/export`, and the compatibility encode route (`POST /api/v1/encore/encoreJobs`) all still create assets with `createdBy: null` even for an authenticated caller, so do not read `null` as \"legacy\" or as \"no principal was available\". IMMUTABLE: a `createdBy` member sent in a `PATCH /api/v1/assets/{id}` body is IGNORED (silently stripped by the request body schema, never a 4xx) and the stored value never changes."
+                    },
                     "updatedAt": {
                       "type": "string"
                     }
@@ -5740,6 +5840,26 @@
                     },
                     "createdAt": {
                       "type": "string"
+                    },
+                    "createdBy": {
+                      "type": "object",
+                      "properties": {
+                        "id": {
+                          "type": "string",
+                          "description": "Identifier of the principal that created the asset: the end-user id a trusted service caller forwarded, or the deployment principal that authenticated the create request."
+                        },
+                        "name": {
+                          "type": "string",
+                          "description": "Display name of that principal, as supplied at creation time. Decoration only \u2014 never an identity \u2014 and omitted when no name was supplied or the supplied one was not trustworthy."
+                        }
+                      },
+                      "required": [
+                        "id"
+                      ],
+                      "additionalProperties": false,
+                      "nullable": true,
+                      "default": null,
+                      "description": "Who created the asset, captured once at creation time alongside `createdAt`. `null` means no creator was recorded, which on its own does NOT mean the asset was created anonymously. Three cases read `null`: an asset created before this field existed; an asset created on a path with no resolvable principal; and an asset created through an asset-creating path that does not record a creator yet. `POST /api/v1/assets` is the only path that records one today \u2014 ingest by URL (`POST /api/v1/assets/ingest-url`), watch-folder ingest, the child assets created by `POST /api/v1/assets/{id}/clip` and `POST /api/v1/assets/{id}/export`, and the compatibility encode route (`POST /api/v1/encore/encoreJobs`) all still create assets with `createdBy: null` even for an authenticated caller, so do not read `null` as \"legacy\" or as \"no principal was available\". IMMUTABLE: a `createdBy` member sent in a `PATCH /api/v1/assets/{id}` body is IGNORED (silently stripped by the request body schema, never a 4xx) and the stored value never changes."
                     },
                     "updatedAt": {
                       "type": "string"
@@ -6534,6 +6654,26 @@
                     "createdAt": {
                       "type": "string"
                     },
+                    "createdBy": {
+                      "type": "object",
+                      "properties": {
+                        "id": {
+                          "type": "string",
+                          "description": "Identifier of the principal that created the asset: the end-user id a trusted service caller forwarded, or the deployment principal that authenticated the create request."
+                        },
+                        "name": {
+                          "type": "string",
+                          "description": "Display name of that principal, as supplied at creation time. Decoration only \u2014 never an identity \u2014 and omitted when no name was supplied or the supplied one was not trustworthy."
+                        }
+                      },
+                      "required": [
+                        "id"
+                      ],
+                      "additionalProperties": false,
+                      "nullable": true,
+                      "default": null,
+                      "description": "Who created the asset, captured once at creation time alongside `createdAt`. `null` means no creator was recorded, which on its own does NOT mean the asset was created anonymously. Three cases read `null`: an asset created before this field existed; an asset created on a path with no resolvable principal; and an asset created through an asset-creating path that does not record a creator yet. `POST /api/v1/assets` is the only path that records one today \u2014 ingest by URL (`POST /api/v1/assets/ingest-url`), watch-folder ingest, the child assets created by `POST /api/v1/assets/{id}/clip` and `POST /api/v1/assets/{id}/export`, and the compatibility encode route (`POST /api/v1/encore/encoreJobs`) all still create assets with `createdBy: null` even for an authenticated caller, so do not read `null` as \"legacy\" or as \"no principal was available\". IMMUTABLE: a `createdBy` member sent in a `PATCH /api/v1/assets/{id}` body is IGNORED (silently stripped by the request body schema, never a 4xx) and the stored value never changes."
+                    },
                     "updatedAt": {
                       "type": "string"
                     }
@@ -7114,6 +7254,26 @@
                     },
                     "createdAt": {
                       "type": "string"
+                    },
+                    "createdBy": {
+                      "type": "object",
+                      "properties": {
+                        "id": {
+                          "type": "string",
+                          "description": "Identifier of the principal that created the asset: the end-user id a trusted service caller forwarded, or the deployment principal that authenticated the create request."
+                        },
+                        "name": {
+                          "type": "string",
+                          "description": "Display name of that principal, as supplied at creation time. Decoration only \u2014 never an identity \u2014 and omitted when no name was supplied or the supplied one was not trustworthy."
+                        }
+                      },
+                      "required": [
+                        "id"
+                      ],
+                      "additionalProperties": false,
+                      "nullable": true,
+                      "default": null,
+                      "description": "Who created the asset, captured once at creation time alongside `createdAt`. `null` means no creator was recorded, which on its own does NOT mean the asset was created anonymously. Three cases read `null`: an asset created before this field existed; an asset created on a path with no resolvable principal; and an asset created through an asset-creating path that does not record a creator yet. `POST /api/v1/assets` is the only path that records one today \u2014 ingest by URL (`POST /api/v1/assets/ingest-url`), watch-folder ingest, the child assets created by `POST /api/v1/assets/{id}/clip` and `POST /api/v1/assets/{id}/export`, and the compatibility encode route (`POST /api/v1/encore/encoreJobs`) all still create assets with `createdBy: null` even for an authenticated caller, so do not read `null` as \"legacy\" or as \"no principal was available\". IMMUTABLE: a `createdBy` member sent in a `PATCH /api/v1/assets/{id}` body is IGNORED (silently stripped by the request body schema, never a 4xx) and the stored value never changes."
                     },
                     "updatedAt": {
                       "type": "string"
@@ -7743,6 +7903,26 @@
                     },
                     "createdAt": {
                       "type": "string"
+                    },
+                    "createdBy": {
+                      "type": "object",
+                      "properties": {
+                        "id": {
+                          "type": "string",
+                          "description": "Identifier of the principal that created the asset: the end-user id a trusted service caller forwarded, or the deployment principal that authenticated the create request."
+                        },
+                        "name": {
+                          "type": "string",
+                          "description": "Display name of that principal, as supplied at creation time. Decoration only \u2014 never an identity \u2014 and omitted when no name was supplied or the supplied one was not trustworthy."
+                        }
+                      },
+                      "required": [
+                        "id"
+                      ],
+                      "additionalProperties": false,
+                      "nullable": true,
+                      "default": null,
+                      "description": "Who created the asset, captured once at creation time alongside `createdAt`. `null` means no creator was recorded, which on its own does NOT mean the asset was created anonymously. Three cases read `null`: an asset created before this field existed; an asset created on a path with no resolvable principal; and an asset created through an asset-creating path that does not record a creator yet. `POST /api/v1/assets` is the only path that records one today \u2014 ingest by URL (`POST /api/v1/assets/ingest-url`), watch-folder ingest, the child assets created by `POST /api/v1/assets/{id}/clip` and `POST /api/v1/assets/{id}/export`, and the compatibility encode route (`POST /api/v1/encore/encoreJobs`) all still create assets with `createdBy: null` even for an authenticated caller, so do not read `null` as \"legacy\" or as \"no principal was available\". IMMUTABLE: a `createdBy` member sent in a `PATCH /api/v1/assets/{id}` body is IGNORED (silently stripped by the request body schema, never a 4xx) and the stored value never changes."
                     },
                     "updatedAt": {
                       "type": "string"
@@ -8471,6 +8651,26 @@
                           },
                           "createdAt": {
                             "type": "string"
+                          },
+                          "createdBy": {
+                            "type": "object",
+                            "properties": {
+                              "id": {
+                                "type": "string",
+                                "description": "Identifier of the principal that created the asset: the end-user id a trusted service caller forwarded, or the deployment principal that authenticated the create request."
+                              },
+                              "name": {
+                                "type": "string",
+                                "description": "Display name of that principal, as supplied at creation time. Decoration only \u2014 never an identity \u2014 and omitted when no name was supplied or the supplied one was not trustworthy."
+                              }
+                            },
+                            "required": [
+                              "id"
+                            ],
+                            "additionalProperties": false,
+                            "nullable": true,
+                            "default": null,
+                            "description": "Who created the asset, captured once at creation time alongside `createdAt`. `null` means no creator was recorded, which on its own does NOT mean the asset was created anonymously. Three cases read `null`: an asset created before this field existed; an asset created on a path with no resolvable principal; and an asset created through an asset-creating path that does not record a creator yet. `POST /api/v1/assets` is the only path that records one today \u2014 ingest by URL (`POST /api/v1/assets/ingest-url`), watch-folder ingest, the child assets created by `POST /api/v1/assets/{id}/clip` and `POST /api/v1/assets/{id}/export`, and the compatibility encode route (`POST /api/v1/encore/encoreJobs`) all still create assets with `createdBy: null` even for an authenticated caller, so do not read `null` as \"legacy\" or as \"no principal was available\". IMMUTABLE: a `createdBy` member sent in a `PATCH /api/v1/assets/{id}` body is IGNORED (silently stripped by the request body schema, never a 4xx) and the stored value never changes."
                           },
                           "updatedAt": {
                             "type": "string"
@@ -11923,6 +12123,26 @@
                     "createdAt": {
                       "type": "string"
                     },
+                    "createdBy": {
+                      "type": "object",
+                      "properties": {
+                        "id": {
+                          "type": "string",
+                          "description": "Identifier of the principal that created the asset: the end-user id a trusted service caller forwarded, or the deployment principal that authenticated the create request."
+                        },
+                        "name": {
+                          "type": "string",
+                          "description": "Display name of that principal, as supplied at creation time. Decoration only \u2014 never an identity \u2014 and omitted when no name was supplied or the supplied one was not trustworthy."
+                        }
+                      },
+                      "required": [
+                        "id"
+                      ],
+                      "additionalProperties": false,
+                      "nullable": true,
+                      "default": null,
+                      "description": "Who created the asset, captured once at creation time alongside `createdAt`. `null` means no creator was recorded, which on its own does NOT mean the asset was created anonymously. Three cases read `null`: an asset created before this field existed; an asset created on a path with no resolvable principal; and an asset created through an asset-creating path that does not record a creator yet. `POST /api/v1/assets` is the only path that records one today \u2014 ingest by URL (`POST /api/v1/assets/ingest-url`), watch-folder ingest, the child assets created by `POST /api/v1/assets/{id}/clip` and `POST /api/v1/assets/{id}/export`, and the compatibility encode route (`POST /api/v1/encore/encoreJobs`) all still create assets with `createdBy: null` even for an authenticated caller, so do not read `null` as \"legacy\" or as \"no principal was available\". IMMUTABLE: a `createdBy` member sent in a `PATCH /api/v1/assets/{id}` body is IGNORED (silently stripped by the request body schema, never a 4xx) and the stored value never changes."
+                    },
                     "updatedAt": {
                       "type": "string"
                     }
@@ -12866,6 +13086,26 @@
                     "createdAt": {
                       "type": "string"
                     },
+                    "createdBy": {
+                      "type": "object",
+                      "properties": {
+                        "id": {
+                          "type": "string",
+                          "description": "Identifier of the principal that created the asset: the end-user id a trusted service caller forwarded, or the deployment principal that authenticated the create request."
+                        },
+                        "name": {
+                          "type": "string",
+                          "description": "Display name of that principal, as supplied at creation time. Decoration only \u2014 never an identity \u2014 and omitted when no name was supplied or the supplied one was not trustworthy."
+                        }
+                      },
+                      "required": [
+                        "id"
+                      ],
+                      "additionalProperties": false,
+                      "nullable": true,
+                      "default": null,
+                      "description": "Who created the asset, captured once at creation time alongside `createdAt`. `null` means no creator was recorded, which on its own does NOT mean the asset was created anonymously. Three cases read `null`: an asset created before this field existed; an asset created on a path with no resolvable principal; and an asset created through an asset-creating path that does not record a creator yet. `POST /api/v1/assets` is the only path that records one today \u2014 ingest by URL (`POST /api/v1/assets/ingest-url`), watch-folder ingest, the child assets created by `POST /api/v1/assets/{id}/clip` and `POST /api/v1/assets/{id}/export`, and the compatibility encode route (`POST /api/v1/encore/encoreJobs`) all still create assets with `createdBy: null` even for an authenticated caller, so do not read `null` as \"legacy\" or as \"no principal was available\". IMMUTABLE: a `createdBy` member sent in a `PATCH /api/v1/assets/{id}` body is IGNORED (silently stripped by the request body schema, never a 4xx) and the stored value never changes."
+                    },
                     "updatedAt": {
                       "type": "string"
                     }
@@ -13718,6 +13958,26 @@
                     },
                     "createdAt": {
                       "type": "string"
+                    },
+                    "createdBy": {
+                      "type": "object",
+                      "properties": {
+                        "id": {
+                          "type": "string",
+                          "description": "Identifier of the principal that created the asset: the end-user id a trusted service caller forwarded, or the deployment principal that authenticated the create request."
+                        },
+                        "name": {
+                          "type": "string",
+                          "description": "Display name of that principal, as supplied at creation time. Decoration only \u2014 never an identity \u2014 and omitted when no name was supplied or the supplied one was not trustworthy."
+                        }
+                      },
+                      "required": [
+                        "id"
+                      ],
+                      "additionalProperties": false,
+                      "nullable": true,
+                      "default": null,
+                      "description": "Who created the asset, captured once at creation time alongside `createdAt`. `null` means no creator was recorded, which on its own does NOT mean the asset was created anonymously. Three cases read `null`: an asset created before this field existed; an asset created on a path with no resolvable principal; and an asset created through an asset-creating path that does not record a creator yet. `POST /api/v1/assets` is the only path that records one today \u2014 ingest by URL (`POST /api/v1/assets/ingest-url`), watch-folder ingest, the child assets created by `POST /api/v1/assets/{id}/clip` and `POST /api/v1/assets/{id}/export`, and the compatibility encode route (`POST /api/v1/encore/encoreJobs`) all still create assets with `createdBy: null` even for an authenticated caller, so do not read `null` as \"legacy\" or as \"no principal was available\". IMMUTABLE: a `createdBy` member sent in a `PATCH /api/v1/assets/{id}` body is IGNORED (silently stripped by the request body schema, never a 4xx) and the stored value never changes."
                     },
                     "updatedAt": {
                       "type": "string"
@@ -14836,6 +15096,26 @@
                     "createdAt": {
                       "type": "string"
                     },
+                    "createdBy": {
+                      "type": "object",
+                      "properties": {
+                        "id": {
+                          "type": "string",
+                          "description": "Identifier of the principal that created the asset: the end-user id a trusted service caller forwarded, or the deployment principal that authenticated the create request."
+                        },
+                        "name": {
+                          "type": "string",
+                          "description": "Display name of that principal, as supplied at creation time. Decoration only \u2014 never an identity \u2014 and omitted when no name was supplied or the supplied one was not trustworthy."
+                        }
+                      },
+                      "required": [
+                        "id"
+                      ],
+                      "additionalProperties": false,
+                      "nullable": true,
+                      "default": null,
+                      "description": "Who created the asset, captured once at creation time alongside `createdAt`. `null` means no creator was recorded, which on its own does NOT mean the asset was created anonymously. Three cases read `null`: an asset created before this field existed; an asset created on a path with no resolvable principal; and an asset created through an asset-creating path that does not record a creator yet. `POST /api/v1/assets` is the only path that records one today \u2014 ingest by URL (`POST /api/v1/assets/ingest-url`), watch-folder ingest, the child assets created by `POST /api/v1/assets/{id}/clip` and `POST /api/v1/assets/{id}/export`, and the compatibility encode route (`POST /api/v1/encore/encoreJobs`) all still create assets with `createdBy: null` even for an authenticated caller, so do not read `null` as \"legacy\" or as \"no principal was available\". IMMUTABLE: a `createdBy` member sent in a `PATCH /api/v1/assets/{id}` body is IGNORED (silently stripped by the request body schema, never a 4xx) and the stored value never changes."
+                    },
                     "updatedAt": {
                       "type": "string"
                     }
@@ -15403,6 +15683,26 @@
                     },
                     "createdAt": {
                       "type": "string"
+                    },
+                    "createdBy": {
+                      "type": "object",
+                      "properties": {
+                        "id": {
+                          "type": "string",
+                          "description": "Identifier of the principal that created the asset: the end-user id a trusted service caller forwarded, or the deployment principal that authenticated the create request."
+                        },
+                        "name": {
+                          "type": "string",
+                          "description": "Display name of that principal, as supplied at creation time. Decoration only \u2014 never an identity \u2014 and omitted when no name was supplied or the supplied one was not trustworthy."
+                        }
+                      },
+                      "required": [
+                        "id"
+                      ],
+                      "additionalProperties": false,
+                      "nullable": true,
+                      "default": null,
+                      "description": "Who created the asset, captured once at creation time alongside `createdAt`. `null` means no creator was recorded, which on its own does NOT mean the asset was created anonymously. Three cases read `null`: an asset created before this field existed; an asset created on a path with no resolvable principal; and an asset created through an asset-creating path that does not record a creator yet. `POST /api/v1/assets` is the only path that records one today \u2014 ingest by URL (`POST /api/v1/assets/ingest-url`), watch-folder ingest, the child assets created by `POST /api/v1/assets/{id}/clip` and `POST /api/v1/assets/{id}/export`, and the compatibility encode route (`POST /api/v1/encore/encoreJobs`) all still create assets with `createdBy: null` even for an authenticated caller, so do not read `null` as \"legacy\" or as \"no principal was available\". IMMUTABLE: a `createdBy` member sent in a `PATCH /api/v1/assets/{id}` body is IGNORED (silently stripped by the request body schema, never a 4xx) and the stored value never changes."
                     },
                     "updatedAt": {
                       "type": "string"
@@ -16063,6 +16363,26 @@
                     },
                     "createdAt": {
                       "type": "string"
+                    },
+                    "createdBy": {
+                      "type": "object",
+                      "properties": {
+                        "id": {
+                          "type": "string",
+                          "description": "Identifier of the principal that created the asset: the end-user id a trusted service caller forwarded, or the deployment principal that authenticated the create request."
+                        },
+                        "name": {
+                          "type": "string",
+                          "description": "Display name of that principal, as supplied at creation time. Decoration only \u2014 never an identity \u2014 and omitted when no name was supplied or the supplied one was not trustworthy."
+                        }
+                      },
+                      "required": [
+                        "id"
+                      ],
+                      "additionalProperties": false,
+                      "nullable": true,
+                      "default": null,
+                      "description": "Who created the asset, captured once at creation time alongside `createdAt`. `null` means no creator was recorded, which on its own does NOT mean the asset was created anonymously. Three cases read `null`: an asset created before this field existed; an asset created on a path with no resolvable principal; and an asset created through an asset-creating path that does not record a creator yet. `POST /api/v1/assets` is the only path that records one today \u2014 ingest by URL (`POST /api/v1/assets/ingest-url`), watch-folder ingest, the child assets created by `POST /api/v1/assets/{id}/clip` and `POST /api/v1/assets/{id}/export`, and the compatibility encode route (`POST /api/v1/encore/encoreJobs`) all still create assets with `createdBy: null` even for an authenticated caller, so do not read `null` as \"legacy\" or as \"no principal was available\". IMMUTABLE: a `createdBy` member sent in a `PATCH /api/v1/assets/{id}` body is IGNORED (silently stripped by the request body schema, never a 4xx) and the stored value never changes."
                     },
                     "updatedAt": {
                       "type": "string"
@@ -16840,6 +17160,26 @@
                     "createdAt": {
                       "type": "string"
                     },
+                    "createdBy": {
+                      "type": "object",
+                      "properties": {
+                        "id": {
+                          "type": "string",
+                          "description": "Identifier of the principal that created the asset: the end-user id a trusted service caller forwarded, or the deployment principal that authenticated the create request."
+                        },
+                        "name": {
+                          "type": "string",
+                          "description": "Display name of that principal, as supplied at creation time. Decoration only \u2014 never an identity \u2014 and omitted when no name was supplied or the supplied one was not trustworthy."
+                        }
+                      },
+                      "required": [
+                        "id"
+                      ],
+                      "additionalProperties": false,
+                      "nullable": true,
+                      "default": null,
+                      "description": "Who created the asset, captured once at creation time alongside `createdAt`. `null` means no creator was recorded, which on its own does NOT mean the asset was created anonymously. Three cases read `null`: an asset created before this field existed; an asset created on a path with no resolvable principal; and an asset created through an asset-creating path that does not record a creator yet. `POST /api/v1/assets` is the only path that records one today \u2014 ingest by URL (`POST /api/v1/assets/ingest-url`), watch-folder ingest, the child assets created by `POST /api/v1/assets/{id}/clip` and `POST /api/v1/assets/{id}/export`, and the compatibility encode route (`POST /api/v1/encore/encoreJobs`) all still create assets with `createdBy: null` even for an authenticated caller, so do not read `null` as \"legacy\" or as \"no principal was available\". IMMUTABLE: a `createdBy` member sent in a `PATCH /api/v1/assets/{id}` body is IGNORED (silently stripped by the request body schema, never a 4xx) and the stored value never changes."
+                    },
                     "updatedAt": {
                       "type": "string"
                     }
@@ -17396,6 +17736,26 @@
                     },
                     "createdAt": {
                       "type": "string"
+                    },
+                    "createdBy": {
+                      "type": "object",
+                      "properties": {
+                        "id": {
+                          "type": "string",
+                          "description": "Identifier of the principal that created the asset: the end-user id a trusted service caller forwarded, or the deployment principal that authenticated the create request."
+                        },
+                        "name": {
+                          "type": "string",
+                          "description": "Display name of that principal, as supplied at creation time. Decoration only \u2014 never an identity \u2014 and omitted when no name was supplied or the supplied one was not trustworthy."
+                        }
+                      },
+                      "required": [
+                        "id"
+                      ],
+                      "additionalProperties": false,
+                      "nullable": true,
+                      "default": null,
+                      "description": "Who created the asset, captured once at creation time alongside `createdAt`. `null` means no creator was recorded, which on its own does NOT mean the asset was created anonymously. Three cases read `null`: an asset created before this field existed; an asset created on a path with no resolvable principal; and an asset created through an asset-creating path that does not record a creator yet. `POST /api/v1/assets` is the only path that records one today \u2014 ingest by URL (`POST /api/v1/assets/ingest-url`), watch-folder ingest, the child assets created by `POST /api/v1/assets/{id}/clip` and `POST /api/v1/assets/{id}/export`, and the compatibility encode route (`POST /api/v1/encore/encoreJobs`) all still create assets with `createdBy: null` even for an authenticated caller, so do not read `null` as \"legacy\" or as \"no principal was available\". IMMUTABLE: a `createdBy` member sent in a `PATCH /api/v1/assets/{id}` body is IGNORED (silently stripped by the request body schema, never a 4xx) and the stored value never changes."
                     },
                     "updatedAt": {
                       "type": "string"
@@ -17955,6 +18315,26 @@
                     },
                     "createdAt": {
                       "type": "string"
+                    },
+                    "createdBy": {
+                      "type": "object",
+                      "properties": {
+                        "id": {
+                          "type": "string",
+                          "description": "Identifier of the principal that created the asset: the end-user id a trusted service caller forwarded, or the deployment principal that authenticated the create request."
+                        },
+                        "name": {
+                          "type": "string",
+                          "description": "Display name of that principal, as supplied at creation time. Decoration only \u2014 never an identity \u2014 and omitted when no name was supplied or the supplied one was not trustworthy."
+                        }
+                      },
+                      "required": [
+                        "id"
+                      ],
+                      "additionalProperties": false,
+                      "nullable": true,
+                      "default": null,
+                      "description": "Who created the asset, captured once at creation time alongside `createdAt`. `null` means no creator was recorded, which on its own does NOT mean the asset was created anonymously. Three cases read `null`: an asset created before this field existed; an asset created on a path with no resolvable principal; and an asset created through an asset-creating path that does not record a creator yet. `POST /api/v1/assets` is the only path that records one today \u2014 ingest by URL (`POST /api/v1/assets/ingest-url`), watch-folder ingest, the child assets created by `POST /api/v1/assets/{id}/clip` and `POST /api/v1/assets/{id}/export`, and the compatibility encode route (`POST /api/v1/encore/encoreJobs`) all still create assets with `createdBy: null` even for an authenticated caller, so do not read `null` as \"legacy\" or as \"no principal was available\". IMMUTABLE: a `createdBy` member sent in a `PATCH /api/v1/assets/{id}` body is IGNORED (silently stripped by the request body schema, never a 4xx) and the stored value never changes."
                     },
                     "updatedAt": {
                       "type": "string"
@@ -24226,6 +24606,24 @@
                           },
                           "createdAt": {
                             "type": "string"
+                          },
+                          "createdBy": {
+                            "type": "object",
+                            "properties": {
+                              "id": {
+                                "type": "string"
+                              },
+                              "name": {
+                                "type": "string"
+                              }
+                            },
+                            "required": [
+                              "id"
+                            ],
+                            "additionalProperties": false,
+                            "nullable": true,
+                            "default": null,
+                            "description": "Who created the asset, captured once at creation time. `null` means no creator was recorded, and on its own does NOT mean the asset was created anonymously: an asset created before this field existed reads `null`, so does an asset created on a path with no resolvable principal, and so does an asset created through a path that does not record a creator yet (today every asset-creating path except `POST /api/v1/assets` \u2014 ingest by URL, watch-folder ingest, the clip and export paths that create child assets, and the compatibility encode route). Immutable and read-only; it cannot be set through any search or update parameter."
                           },
                           "updatedAt": {
                             "type": "string"
