@@ -156,6 +156,37 @@ const assetSchema = z.object({
   // canonical search endpoint.
   retention: AssetRetentionWindowSchema.optional(),
   createdAt: z.string(),
+  // Who created the asset (issue #1369) — the same immutable creator the
+  // single-asset read and the asset list publish, projected here so a search hit
+  // carries WHO alongside the `createdAt` WHEN it already carries, instead of
+  // forcing a per-hit follow-up GET.
+  //
+  // CONTRACT: `Asset.createdBy` / `CreatedBy` (src/data/asset-repo.ts),
+  // persisted at `administrative.createdBy` (`CreatedBySchema`,
+  // src/data/asset-document.ts) and published by `createdBySchema` in
+  // src/routes/assets.ts. Declared locally for the same reason every other
+  // member of this schema is (this router owns its own projection), with the
+  // identical `{ id, name? } | null` shape and the same `.default(null)` so a
+  // hit on a pre-#1369 asset serializes as `null` and never fails the search.
+  createdBy: z
+    .object({
+      id: z.string(),
+      name: z.string().optional()
+    })
+    .nullable()
+    .default(null)
+    .describe(
+      'Who created the asset, captured once at creation time. `null` means no ' +
+        'creator was recorded, and on its own does NOT mean the asset was ' +
+        'created anonymously: an asset created before this field existed reads ' +
+        '`null`, so does an asset created on a path with no resolvable ' +
+        'principal, and so does an asset created through a path that does not ' +
+        'record a creator yet (today every asset-creating path except `POST ' +
+        '/api/v1/assets` — ingest by URL, watch-folder ingest, the clip and ' +
+        'export paths that create child assets, and the compatibility encode ' +
+        'route). Immutable and read-only; it cannot be set through any search ' +
+        'or update parameter.'
+    ),
   updatedAt: z.string()
 });
 

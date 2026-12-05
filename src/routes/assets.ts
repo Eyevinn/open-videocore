@@ -37,6 +37,7 @@ import {
   type Asset,
   type AssetAudioTrack,
   type AssetRepository,
+  type CreatedBy,
   type PackagedOutput,
   type SubtitleTrack,
   type VideoTrack
@@ -98,7 +99,15 @@ import { WorkspaceAccessError } from '../data/guard.js';
 import { externalIdUniquenessEnforced } from '../data/external-id-uniqueness.js';
 import { resourceAuthorizationPreHandler } from '../auth/authorize.js';
 import { authGate } from '../auth/middleware.js';
-import type { ResolvedPrincipal } from '../auth/principal.js';
+// Acting principal (issue #1361) + its display name (issue #1369): the ONE
+// helper that answers "who is acting on this request", honouring a trusted
+// service caller's forwarded end-user identity and ignoring a direct end-user
+// caller's (the header is stripped at the trust boundary).
+import {
+  getActingPrincipal,
+  type ActingPrincipalRequest,
+  type ResolvedPrincipal
+} from '../auth/principal.js';
 import { DEPLOYMENT_CONTEXT } from '../auth/workspace.js';
 import { InMemoryJobRepository, type JobRepository } from '../data/job-repo.js';
 import { emitAudit, originActor, type AuditEmitter } from '../data/audit-emit.js';
@@ -533,6 +542,75 @@ function tagActorFrom(principal: ResolvedPrincipal | undefined): string | null {
   return principal ? principal.principal.kind : null;
 }
 
+// Creator recorded on an asset at creation time (issue #1369).
+//
+// CONTRACT: `getActingPrincipal(request): ActingPrincipal` with
+// `{ id: string | null; source: ActingPrincipalSource; name: string | null }`
+// (src/auth/principal.ts). It is the single place the trust rule lives:
+//   - a TRUSTED service caller's `X-User-Id` / `X-User-Name` are honoured
+//     (source 'user-id-header'), so the end user the caller acts for is
+//     recorded;
+//   - a DIRECT end-user caller's headers were deleted at the trust boundary
+//     (registerPrincipal's onRequest hook), so its OWN authenticated principal
+//     is recorded instead and the headers cannot be spoofed;
+//   - `id: null` (no principal resolvable on the path at all) records NO
+//     creator — `null`, the same value a pre-#1369 asset reads as — rather than
+//     a fabricated one.
+// `name` is attached only when the helper returned one, so "no display name" is
+// an absent key rather than an empty string.
+function createdByFrom(request: ActingPrincipalRequest): CreatedBy | null {
+  const acting = getActingPrincipal(request);
+  if (acting.id === null) {
+    return null;
+  }
+  return acting.name !== null ? { id: acting.id, name: acting.name } : { id: acting.id };
+}
+
+// Creator on the read contract (issue #1369): `{ id, name? } | null`.
+//
+// CONTRACT: `CreatedBy` (src/data/asset-repo.ts) persisted at
+// `administrative.createdBy` (`CreatedBySchema`, src/data/asset-document.ts).
+// `.default(null)` is what makes a LEGACY asset read cleanly: a document written
+// before #1369 carries no creator, `fromAssetDocument` maps that to `null`, and
+// any asset projection that never set the field at all is serialized as `null`
+// too — so the member is always present on the wire and never fails a read.
+const createdBySchema = z
+  .object({
+    id: z.string().describe(
+      'Identifier of the principal that created the asset: the end-user id a ' +
+        'trusted service caller forwarded, or the deployment principal that ' +
+        'authenticated the create request.'
+    ),
+    name: z
+      .string()
+      .optional()
+      .describe(
+        'Display name of that principal, as supplied at creation time. ' +
+          'Decoration only — never an identity — and omitted when no name was ' +
+          'supplied or the supplied one was not trustworthy.'
+      )
+  })
+  .nullable()
+  .default(null)
+  .describe(
+    'Who created the asset, captured once at creation time alongside ' +
+      '`createdAt`. `null` means no creator was recorded, which on its own ' +
+      'does NOT mean the asset was created anonymously. Three cases read ' +
+      '`null`: an asset created before this field existed; an asset created on ' +
+      'a path with no resolvable principal; and an asset created through an ' +
+      'asset-creating path that does not record a creator yet. `POST ' +
+      '/api/v1/assets` is the only path that records one today — ingest by URL ' +
+      '(`POST /api/v1/assets/ingest-url`), watch-folder ingest, the child ' +
+      'assets created by `POST /api/v1/assets/{id}/clip` and `POST ' +
+      '/api/v1/assets/{id}/export`, and the compatibility encode route (`POST ' +
+      '/api/v1/encore/encoreJobs`) all still create assets with `createdBy: ' +
+      'null` even for an authenticated caller, so do not read `null` as ' +
+      '"legacy" or as "no principal was available". IMMUTABLE: a ' +
+      '`createdBy` member sent in a `PATCH /api/v1/assets/{id}` body is ' +
+      'IGNORED (silently stripped by the request body schema, never a 4xx) and ' +
+      'the stored value never changes.'
+  );
+
 // Media ID is deliberately NOT a member of this schema (ADR-028 D7, issue
 // #1366). This is a plain `z.object`, so Zod STRIPS unknown keys: a client that
 // sends `mediaId` has it removed here, and `CreateAssetInput`
@@ -561,6 +639,16 @@ const createSchema = z.object({
 // has no field for it — exactly how `externalIdentifiers` is kept out. `metadata` here is
 // SHALLOW-MERGED into the asset's existing metadata (issue #12) — to replace
 // the whole object use PUT /:id/metadata instead.
+//
+// `createdBy` (issue #1369) is absent for the SAME reason, and the documented
+// choice between the two options the issue allows is IGNORE, not refuse: a
+// supplied `createdBy` is silently stripped here (no 4xx), `UpdateAssetInput`
+// has no member for it to land in, and both repository tiers re-assert the
+// stored value from the existing asset on every patch — so the response carries
+// the unchanged creator. The choice is published on the field itself
+// (`createdBySchema.describe(...)` above), which is what a caller reads, and it
+// matches how every other immutable system-owned field on this route behaves
+// (`mediaId`, `stackName`, `createdAt`) rather than making one of them a 400.
 const updateSchema = z
   .object({
     name: z.string().min(1).max(256).optional(),
@@ -1578,6 +1666,10 @@ const assetSchema = z.object({
   // not persisted on the asset document and is never accepted from a client.
   retention: retentionWindowSchema.optional(),
   createdAt: z.string(),
+  // WHO created the asset (issue #1369), published next to WHEN. Always present
+  // on every single-asset read, every list page and the search projection;
+  // `null` for an asset with no recorded creator. See createdBySchema above.
+  createdBy: createdBySchema,
   updatedAt: z.string()
 });
 
@@ -4281,11 +4373,20 @@ export const assetsRouter: FastifyPluginAsync<AssetsRouterOptions> = async (fast
       // added ONLY when `tags` is present, so a create without tags produces a
       // byte-identical document to before. CONTRACT: `CreateAssetInput.tagsAddedBy`
       // (`string | null | undefined`), src/data/asset-repo.ts:872.
-      const asset = await repo.create(
-        request.body.tags !== undefined
-          ? { ...request.body, tagsAddedBy: tagActorFrom(request.principal) }
-          : request.body
-      );
+      //
+      // Immutable creator (issue #1369). Recorded from the acting principal —
+      // NOT from the request body, which has no `createdBy` member (plain
+      // `z.object` createSchema strips one) — so a client cannot claim to be
+      // someone else. `null` when no principal is resolvable, which stores
+      // nothing and reads back as `null`. CONTRACT: `CreateAssetInput.createdBy`
+      // (`CreatedBy | null | undefined`), src/data/asset-repo.ts.
+      const asset = await repo.create({
+        ...request.body,
+        ...(request.body.tags !== undefined
+          ? { tagsAddedBy: tagActorFrom(request.principal) }
+          : {}),
+        createdBy: createdByFrom(request)
+      });
       // Audit: asset created (issue #564). One entry, targetId = new asset id.
       emitAudit(
         audit,

@@ -174,6 +174,17 @@ export const USER_ID_HEADER = 'x-user-id';
 // truncated, so we never record a mangled identity.
 export const USER_ID_MAX_LENGTH = 256;
 
+// The optional DISPLAY NAME header that accompanies `X-User-Id` (issue #1369),
+// lowercased for the same reason. It travels from the SAME fronting layer across
+// the SAME trust boundary as `X-User-Id`, so it is governed by the one
+// `trustRoleHeader` declaration and stripped in the same onRequest hook below.
+export const USER_NAME_HEADER = 'x-user-name';
+
+// Maximum accepted length of the display name (issue #1369). Same bound as the
+// identifier: a label long enough for any real human name, short enough that an
+// oversized value is an anomaly we reject rather than truncate.
+export const USER_NAME_MAX_LENGTH = 256;
+
 // Control characters are rejected: C0 (U+0000-U+001F), DEL (U+007F) and C1
 // (U+0080-U+009F). They cannot occur in a legitimate identifier and would
 // corrupt logs, audit records and provenance values downstream.
@@ -205,6 +216,17 @@ export interface ActingPrincipal {
   id: string | null;
   // How `id` was arrived at. See ActingPrincipalSource.
   source: ActingPrincipalSource;
+  // OPTIONAL human-readable label for `id`, from `X-User-Name` (issue #1369).
+  // Non-authoritative decoration: it is never an identity, never compared, and
+  // never used for authorisation — `id` alone answers "who acted".
+  //
+  // `null` whenever there is no trustworthy name, which is every case except
+  // "a trusted service caller asserted an end-user identity AND a valid name":
+  //   - source !== 'user-id-header' (no forwarded end user) — naming the single
+  //     deployment-wide operator principal would be a fabrication, so null.
+  //   - the header is absent or fails validation — null, never an error, for the
+  //     same reason an invalid `X-User-Id` is ignored (see getActingPrincipal).
+  name: string | null;
 }
 
 // The minimum request surface getActingPrincipal needs: the headers bag and the
@@ -259,6 +281,44 @@ function isValidUserId(raw: string | string[] | undefined): raw is string {
   return !USER_ID_SEPARATORS.test(trimmed);
 }
 
+// Validate a raw `X-User-Name` header value (issue #1369): a single, non-empty,
+// bounded string with no control characters. The `string[]` guard and the
+// control-character and length rules are deliberately IDENTICAL to the
+// identifier's, for the same reasons (a repeated header is an anomaly we do not
+// pick from; a control character would corrupt logs and audit records).
+//
+// The ONE rule that is deliberately NOT applied here is the separator check: a
+// display name legitimately contains spaces, and commonly a comma
+// ("Doe, Jane"), so rejecting those would reject real names. That is safe
+// because this value is never an identity: it is honoured ONLY alongside a
+// VALID `X-User-Id` (which does reject the parser's joined form), so a fronting
+// layer that sends the name header twice can at worst record a mangled LABEL —
+// it can never change WHO the request is attributed to.
+function isValidUserName(raw: string | string[] | undefined): raw is string {
+  if (typeof raw !== 'string') {
+    return false;
+  }
+  if (raw.length > USER_NAME_MAX_LENGTH) {
+    return false;
+  }
+  if (CONTROL_CHARACTERS.test(raw)) {
+    return false;
+  }
+  return raw.trim().length > 0;
+}
+
+// The display name to pair with an honoured `X-User-Id` (issue #1369). Returns
+// null for an absent or invalid value — never throws, never 400s — so a
+// malformed label from the fronting layer cannot fail the caller's actual asset
+// operation (the same documented choice `getActingPrincipal` makes for an
+// invalid identifier).
+function actingName(headers: ActingPrincipalRequest['headers']): string | null {
+  const raw = headers[USER_NAME_HEADER];
+  // Trimmed exactly as the identifier is, and otherwise kept verbatim: a
+  // display name's capitalisation and internal punctuation are the user's.
+  return isValidUserName(raw) ? raw.trim() : null;
+}
+
 // THE helper route handlers call to learn who to attribute a request to
 // (issue #1361). Pure, non-throwing, no I/O — like resolvePrincipalRole, it
 // RESOLVES and never enforces.
@@ -291,23 +351,25 @@ export function getActingPrincipal(request: ActingPrincipalRequest): ActingPrinc
   // No resolved principal ⇒ no trust boundary ran on this path. Ignore any
   // header and report the same "unknown actor" null tagActorFrom stores.
   if (!resolved) {
-    return { id: null, source: 'authenticated' };
+    return { id: null, source: 'authenticated', name: null };
   }
 
   const authenticatedId = resolved.principal.kind;
   const raw = request.headers[USER_ID_HEADER];
 
   if (raw === undefined) {
-    return { id: authenticatedId, source: 'authenticated' };
+    return { id: authenticatedId, source: 'authenticated', name: null };
   }
 
   if (!isValidUserId(raw)) {
-    return { id: authenticatedId, source: 'invalid-user-id-header' };
+    return { id: authenticatedId, source: 'invalid-user-id-header', name: null };
   }
 
   // Trim surrounding whitespace, exactly as the role resolver does, and keep the
-  // value otherwise verbatim (identifiers are case-sensitive).
-  return { id: raw.trim(), source: 'user-id-header' };
+  // value otherwise verbatim (identifiers are case-sensitive). The display name
+  // (issue #1369) rides along ONLY here, with an honoured forwarded identity —
+  // see ActingPrincipal.name for why every other branch reports null.
+  return { id: raw.trim(), source: 'user-id-header', name: actingName(request.headers) };
 }
 
 // Decorate FastifyRequest with the resolved principal, mirroring the
@@ -344,7 +406,8 @@ export interface PrincipalOptions {
   //     value and is honoured.
   //
   // The SAME flag governs the optional `X-User-Id` identity header (issue
-  // #1361): both headers arrive from the same fronting layer across the same
+  // #1361) and the optional `X-User-Name` display-name header that accompanies
+  // it (issue #1369): all of them arrive from the same fronting layer across the same
   // trust boundary, so one declaration covers both. Trusted ⇒ the caller is the
   // trusted service principal and may assert the end user's identity for
   // provenance; untrusted ⇒ the caller is treated as a direct end-user caller
@@ -385,6 +448,12 @@ export function registerPrincipal(app: FastifyInstance, opts: PrincipalOptions):
       // hook — guarantees no handler can observe a spoofed end-user identity, so
       // getActingPrincipal falls back to the authenticated principal.
       delete request.headers[USER_ID_HEADER];
+      // Same boundary, same reasoning, for the optional display-name header
+      // (issue #1369): it is honoured "under the same trust rule as X-User-Id",
+      // so it is stripped by the same declaration. Deleting it here means a
+      // direct end-user caller cannot plant a display label either — not even
+      // next to a stripped identity.
+      delete request.headers[USER_NAME_HEADER];
     }
     // Fastify lowercases header keys; read the lowercased ROLE_HEADER exactly as
     // the existing x-stack-name read does (src/main.ts:356). No reply is ever

@@ -855,6 +855,27 @@ export type Asset = {
   // is additionalProperties: false). Optional on the type because assets created
   // before #1366 carry none until the backfill runs.
   mediaId?: string;
+  // Who created the asset (issue #1369), captured ONCE at creation time and
+  // IMMUTABLE thereafter. Persisted in the ADR-005 `administrative` namespace
+  // beside `createdAt` (system-owned provenance of WHO, next to WHEN), never
+  // under editorial `descriptive`.
+  //
+  // Three-state on purpose, and `null` is a first-class value:
+  //   - a `CreatedBy` — the acting principal resolved at create time.
+  //   - `null`        — no creator was recorded: either the asset predates this
+  //                     field (every asset written before #1369) or it was
+  //                     created on a path with no resolvable principal. Reads
+  //                     MUST surface this as `null`, never fail — the whole
+  //                     point of the field being additive with no migration.
+  //   - `undefined`   — in-memory "not loaded/not set"; `createdByFor()` folds
+  //                     it onto the same `null` the read contract publishes, so
+  //                     callers never have to tell the two apart.
+  //
+  // Absent from `UpdateAssetInput` so no patch path has anywhere to write it,
+  // and re-asserted from the existing asset by both repository tiers' patch
+  // application — immutability is enforced at the repository, not only by the
+  // route body schema.
+  createdBy?: CreatedBy | null;
   createdAt: string;
   updatedAt: string;
 };
@@ -890,6 +911,14 @@ export type CreateAssetInput = {
   // repository stamps `currentDocumentStackName()` — and supplied only by a
   // caller that knows the stack while not running inside its context (tests).
   stackName?: string;
+  // Who is creating the asset (issue #1369). Supplied by the request-bound
+  // create paths from the acting principal (`getActingPrincipal`,
+  // src/auth/principal.ts); omitted (or null) by every system/internal caller
+  // with no resolvable principal, which stores NOTHING and therefore reads back
+  // as `createdBy: null` — the same value a pre-#1369 asset reads as. Recorded
+  // VERBATIM as given at creation time: the stored label is a snapshot, not a
+  // live lookup, so a later rename upstream does not rewrite history.
+  createdBy?: CreatedBy | null;
 };
 
 // Mutable fields accepted by PATCH. `status` is validated against the state
@@ -1789,6 +1818,61 @@ export function tagProvenanceFor(
   return out;
 }
 
+// ---------------------------------------------------------------------------
+// Immutable creator (issue #1369)
+// ---------------------------------------------------------------------------
+
+// Who created an asset. `id` is the acting principal recorded at creation time
+// (CONTRACT: `ActingPrincipal.id`, src/auth/principal.ts — either a trusted
+// service caller's forwarded `X-User-Id` or the single deployment-wide operator
+// principal's `kind`). `name` is an OPTIONAL display label for that id
+// (`ActingPrincipal.name`, from `X-User-Name`): decoration only, absent whenever
+// no trustworthy name was supplied, and never an identity.
+//
+// `id` is REQUIRED here on purpose: "a creator with no id" is not a state worth
+// representing — that case is the whole-value `null` documented on
+// `Asset.createdBy`, which is also what every pre-#1369 asset reads as.
+export type CreatedBy = {
+  id: string;
+  name?: string;
+};
+
+// Normalise a creator value for STORAGE at creation time (issue #1369). Pure,
+// non-throwing, so both repository tiers call it on the create path.
+//
+// Rules:
+//   - nothing usable (absent / null / blank id) -> `null`: store no creator at
+//     all rather than a half-recorded one. The asset then reads exactly like a
+//     pre-#1369 asset, which is a documented, non-failing state.
+//   - a blank-or-absent name -> the `name` key is DROPPED entirely (not stored
+//     as an empty string), so "no name was supplied" is one shape, not two.
+//   - both are trimmed and otherwise kept verbatim: an identifier is
+//     case-sensitive, and a display name's capitalisation is the user's.
+export function normalizeCreatedBy(value: CreatedBy | null | undefined): CreatedBy | null {
+  if (!value) {
+    return null;
+  }
+  const id = typeof value.id === 'string' ? value.id.trim() : '';
+  if (id.length === 0) {
+    return null;
+  }
+  const name = typeof value.name === 'string' ? value.name.trim() : '';
+  return name.length > 0 ? { id, name } : { id };
+}
+
+// Read an asset's creator (issue #1369). The READ-CONTRACT accessor: it folds
+// the in-memory `undefined` ("not set / pre-#1369") onto the same `null` the API
+// publishes, so a legacy asset reads as `null` and NOTHING on the read path has
+// to branch on which of the two it got. Never throws — that is the acceptance
+// criterion for legacy assets.
+export function createdByFor(asset: Pick<Asset, 'createdBy'>): CreatedBy | null {
+  const stored = asset.createdBy;
+  if (!stored) {
+    return null;
+  }
+  return stored.name !== undefined ? { id: stored.id, name: stored.name } : { id: stored.id };
+}
+
 // Deduplicate a tag list while preserving first-seen order (issue #11).
 export function normalizeTags(tags: readonly string[]): string[] {
   const seen = new Set<string>();
@@ -1951,6 +2035,11 @@ export class InMemoryAssetRepository implements AssetRepository {
       // Durable stack identity (issue #1097). Undefined outside a request,
       // which preserves the previous default-stack behaviour.
       stackName: input.stackName ?? currentDocumentStackName(),
+      // Immutable creator (issue #1369), recorded VERBATIM as supplied at
+      // creation time. `null` when the caller had no resolvable principal, which
+      // is stored as absence by the document mapper and read back as `null` —
+      // identical to a pre-#1369 asset.
+      createdBy: normalizeCreatedBy(input.createdBy),
       createdAt: now,
       updatedAt: now
     };
@@ -2197,6 +2286,12 @@ export class InMemoryAssetRepository implements AssetRepository {
     }
     const now = new Date().toISOString();
     const next: Asset = { ...existing, updatedAt: now };
+    // Immutable creator (issue #1369). Re-asserted from the EXISTING asset
+    // before any patch field is applied, so the stored value survives every
+    // write path regardless of what a runtime patch object happens to carry —
+    // `UpdateAssetInput` has no `createdBy` member, and this line is what makes
+    // that a repository-enforced invariant rather than a type-only one.
+    next.createdBy = existing.createdBy;
     if (patch.name !== undefined) next.name = patch.name;
     if (patch.description !== undefined) next.description = patch.description;
     if (patch.objectKey !== undefined) next.objectKey = patch.objectKey;
