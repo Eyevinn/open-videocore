@@ -600,10 +600,12 @@ const createdBySchema = z
       'a path with no resolvable principal; and an asset created through an ' +
       'asset-creating path that does not record a creator yet. `POST ' +
       '/api/v1/assets` is the only path that records one today — ingest by URL ' +
-      '(`POST /api/v1/assets/ingest-url`), watch-folder ingest and the ' +
-      'compatibility encode route (`POST /encoreJobs`) still create assets ' +
-      'with `createdBy: null` even for an authenticated caller, so do not read ' +
-      '`null` as "legacy" or as "no principal was available". IMMUTABLE: a ' +
+      '(`POST /api/v1/assets/ingest-url`), watch-folder ingest, the child ' +
+      'assets created by `POST /api/v1/assets/{id}/clip` and `POST ' +
+      '/api/v1/assets/{id}/export`, and the compatibility encode route (`POST ' +
+      '/api/v1/encore/encoreJobs`) all still create assets with `createdBy: ' +
+      'null` even for an authenticated caller, so do not read `null` as ' +
+      '"legacy" or as "no principal was available". IMMUTABLE: a ' +
       '`createdBy` member sent in a `PATCH /api/v1/assets/{id}` body is ' +
       'IGNORED (silently stripped by the request body schema, never a 4xx) and ' +
       'the stored value never changes.'

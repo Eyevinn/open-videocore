@@ -182,9 +182,10 @@ const assetSchema = z.object({
         '`null`, so does an asset created on a path with no resolvable ' +
         'principal, and so does an asset created through a path that does not ' +
         'record a creator yet (today every asset-creating path except `POST ' +
-        '/api/v1/assets` — ingest by URL, watch-folder ingest and the ' +
-        'compatibility encode route). Immutable and read-only; it cannot be set ' +
-        'through any search or update parameter.'
+        '/api/v1/assets` — ingest by URL, watch-folder ingest, the clip and ' +
+        'export paths that create child assets, and the compatibility encode ' +
+        'route). Immutable and read-only; it cannot be set through any search ' +
+        'or update parameter.'
     ),
   updatedAt: z.string()
 });
