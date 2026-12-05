@@ -156,6 +156,31 @@ const assetSchema = z.object({
   // canonical search endpoint.
   retention: AssetRetentionWindowSchema.optional(),
   createdAt: z.string(),
+  // Who created the asset (issue #1369) — the same immutable creator the
+  // single-asset read and the asset list publish, projected here so a search hit
+  // carries WHO alongside the `createdAt` WHEN it already carries, instead of
+  // forcing a per-hit follow-up GET.
+  //
+  // CONTRACT: `Asset.createdBy` / `CreatedBy` (src/data/asset-repo.ts),
+  // persisted at `administrative.createdBy` (`CreatedBySchema`,
+  // src/data/asset-document.ts) and published by `createdBySchema` in
+  // src/routes/assets.ts. Declared locally for the same reason every other
+  // member of this schema is (this router owns its own projection), with the
+  // identical `{ id, name? } | null` shape and the same `.default(null)` so a
+  // hit on a pre-#1369 asset serializes as `null` and never fails the search.
+  createdBy: z
+    .object({
+      id: z.string(),
+      name: z.string().optional()
+    })
+    .nullable()
+    .default(null)
+    .describe(
+      'Who created the asset, captured once at creation time. `null` when no ' +
+        'creator was recorded — an asset created before this field existed, or ' +
+        'created on a path with no resolvable principal. Immutable and ' +
+        'read-only; it cannot be set through any search or update parameter.'
+    ),
   updatedAt: z.string()
 });
 

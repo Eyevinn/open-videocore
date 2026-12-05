@@ -387,6 +387,20 @@ export const TagProvenanceSchema = z.object({
 });
 export type DocTagProvenance = z.infer<typeof TagProvenanceSchema>;
 
+// Who created the asset (issue #1369). Mirrors the `CreatedBy` type in
+// asset-repo.ts: `id` is the acting principal recorded at creation time and is
+// REQUIRED whenever the block exists at all; `name` is an OPTIONAL display label
+// that is simply absent when none was supplied. "No creator recorded" is
+// expressed by the WHOLE BLOCK being absent (see administrative.createdBy
+// below), never by a present block with an empty id — so there is exactly one
+// representation of the unknown case and it is the one every pre-#1369 document
+// already has.
+export const CreatedBySchema = z.object({
+  id: z.string().min(1),
+  name: z.string().optional()
+});
+export type DocCreatedBy = z.infer<typeof CreatedBySchema>;
+
 export const AssetDocumentSchema = z.object({
   _id: z.string(), // ULID
   _rev: z.string().optional(), // CouchDB MVCC token
@@ -431,6 +445,19 @@ export const AssetDocumentSchema = z.object({
   administrative: z.object({
     createdAt: z.string(),
     updatedAt: z.string(),
+    // WHO created the asset (issue #1369), recorded once at creation time and
+    // immutable afterwards. It sits here beside `createdAt` — the WHEN of the
+    // same event — because it is system-owned provenance (ADR-005
+    // `administrative`), NOT editorial content a caller may patch under
+    // `descriptive`.
+    //
+    // BACKWARD COMPATIBILITY (no data migration, no schemaVersion bump): the
+    // field is OPTIONAL, so every document written before #1369 still parses —
+    // it simply carries no block, and `fromAssetDocument` maps that to
+    // `createdBy: null`, which is what the read contract publishes. The same
+    // absence is written for an asset created on a path with no resolvable
+    // principal, so "legacy" and "unattributable" are one byte-identical shape.
+    createdBy: CreatedBySchema.optional(),
     source: z.object({
       method: z.enum(ASSET_SOURCE_METHODS),
       originUri: z.string().optional()
@@ -715,6 +742,17 @@ export function toAssetDocument(
   // the externalIdentifiers / stackName pattern above.
   if (asset.mediaId) {
     doc.administrative.mediaId = asset.mediaId;
+  }
+  // Immutable creator (issue #1369). Written ONLY when a creator was actually
+  // recorded, so an asset with none (`null`/`undefined`) round-trips with the
+  // field ABSENT — byte-identical to a pre-#1369 document — and the two unknown
+  // states cannot diverge in storage. `name` is likewise written only when
+  // present, so "no display name" is absence rather than an empty string.
+  if (asset.createdBy && asset.createdBy.id) {
+    doc.administrative.createdBy =
+      asset.createdBy.name !== undefined
+        ? { id: asset.createdBy.id, name: asset.createdBy.name }
+        : { id: asset.createdBy.id };
   }
   if (asset.objectKey) {
     doc.administrative.storage = {
@@ -1068,6 +1106,16 @@ export function fromAssetDocument(doc: AssetDocument): Asset {
     // Media ID (issue #1366). Absent on pre-#1366 documents, which read back as
     // undefined — the documented legacy case until the backfill runs.
     mediaId: doc.administrative.mediaId,
+    // Immutable creator (issue #1369). An absent block — every pre-#1369
+    // document, and every asset created with no resolvable principal — reads
+    // back as the CONCRETE `null` the API publishes, rather than `undefined`,
+    // so no read path has to distinguish "legacy" from "none" and nothing fails
+    // on a legacy asset.
+    createdBy: doc.administrative.createdBy
+      ? doc.administrative.createdBy.name !== undefined
+        ? { id: doc.administrative.createdBy.id, name: doc.administrative.createdBy.name }
+        : { id: doc.administrative.createdBy.id }
+      : null,
     createdAt: doc.administrative.createdAt,
     updatedAt: doc.administrative.updatedAt
   };

@@ -50,6 +50,7 @@ import {
   initialHistory,
   initialProvenance,
   applyTagProvenance,
+  normalizeCreatedBy,
   normalizeTags,
   provenanceForPatch,
   MAX_LIMIT,
@@ -169,6 +170,11 @@ export class CouchAssetRepository implements AssetRepository {
       // can re-enter it even with no ambient context. Undefined outside a
       // request, which preserves the previous default-stack behaviour.
       stackName: input.stackName ?? currentDocumentStackName(),
+      // Immutable creator (issue #1369), identical to the in-memory tier
+      // (src/data/asset-repo.ts): recorded verbatim as supplied, or `null` when
+      // the caller had no resolvable principal — which the document mapper
+      // stores as ABSENCE, so a create with no creator writes pre-#1369 bytes.
+      createdBy: normalizeCreatedBy(input.createdBy),
       createdAt: now,
       updatedAt: now
     };
@@ -548,6 +554,11 @@ export class CouchAssetRepository implements AssetRepository {
   private applyPatch(existing: Asset, patch: UpdateAssetInput): Asset {
     const now = new Date().toISOString();
     const next: Asset = { ...existing, updatedAt: now };
+    // Immutable creator (issue #1369) — the same repository-enforced re-assert
+    // the in-memory tier does (src/data/asset-repo.ts `update`): the value comes
+    // from the freshly re-read document on every retry attempt, so a conflict
+    // retry cannot resurrect or drop it either.
+    next.createdBy = existing.createdBy;
     if (patch.name !== undefined) next.name = patch.name;
     if (patch.description !== undefined) next.description = patch.description;
     if (patch.objectKey !== undefined) next.objectKey = patch.objectKey;
