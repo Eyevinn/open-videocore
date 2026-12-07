@@ -727,17 +727,24 @@ const createdBySchema = z
       'does NOT mean the asset was created anonymously. Three cases read ' +
       '`null`: an asset created before this field existed; an asset created on ' +
       'a path with no resolvable principal; and an asset created through an ' +
-      'asset-creating path that does not record a creator yet. `POST ' +
-      '/api/v1/assets` is the only path that records one today — ingest by URL ' +
-      '(`POST /api/v1/assets/ingest-url`), watch-folder ingest, the child ' +
-      'assets created by `POST /api/v1/assets/{id}/clip` and `POST ' +
+      'asset-creating path that does not record a creator yet. The ' +
+      'request-bound creation paths record one: `POST /api/v1/assets` and ' +
+      'ingest by URL (`POST /api/v1/assets/ingest-url`, both the OSC-managed ' +
+      'and the external-backend source). Watch-folder ingest records `null` by ' +
+      'design — it runs with no calling principal and its configuration names ' +
+      'no owning service principal, so there is nothing honest to record. The ' +
+      'child assets created by `POST /api/v1/assets/{id}/clip` and `POST ' +
       '/api/v1/assets/{id}/export`, and the compatibility encode route (`POST ' +
-      '/api/v1/encore/encoreJobs`) all still create assets with `createdBy: ' +
-      'null` even for an authenticated caller, so do not read `null` as ' +
-      '"legacy" or as "no principal was available". IMMUTABLE: a ' +
-      '`createdBy` member sent in a `PATCH /api/v1/assets/{id}` body is ' +
-      'IGNORED (silently stripped by the request body schema, never a 4xx) and ' +
-      'the stored value never changes.'
+      '/api/v1/encore/encoreJobs`), still create assets with `createdBy: null` ' +
+      'even for an authenticated caller, so do not read `null` as "legacy" or ' +
+      'as "no principal was available". IMMUTABLE: the value is the asset\'s ' +
+      'CREATOR and never the last writer — a `createdBy` member sent in a ' +
+      '`PATCH /api/v1/assets/{id}` body is IGNORED (silently stripped by the ' +
+      'request body schema, never a 4xx), and finishing an upload against an ' +
+      'existing asset (`POST /api/v1/assets/{id}/multipart/{uploadId}/' +
+      'complete`, `POST /api/v1/assets/{id}/upload-complete`) likewise leaves ' +
+      'it untouched, so the principal that created the asset and initiated the ' +
+      'upload stays recorded even when a different principal completes it.'
   );
 
 // Media ID is deliberately NOT a member of this schema (ADR-028 D7, issue
@@ -4640,11 +4647,22 @@ export const assetsRouter: FastifyPluginAsync<AssetsRouterOptions> = async (fast
         // actor as POST / and POST /:id/tags rather than leaving `addedBy: null`.
         // Added only when `tags` was supplied, so a tagless ingest is unchanged.
         // CONTRACT: `CreateAssetInput.tagsAddedBy`, src/data/asset-repo.ts:872.
+        //
+        // Immutable creator (issue #1370, completing #1369). URL-pull ingest is a
+        // request-bound asset-creating path, so it records the creator through the
+        // SAME single mechanism `POST /` uses — `createdByFrom` -> the ONE
+        // `getActingPrincipal` helper (src/auth/principal.ts) — rather than a
+        // second one. Nothing is read from the request body: `ingestUrlSchema`
+        // has no `createdBy` member, so a caller still cannot claim to be someone
+        // else. `null` when no principal is resolvable, which stores nothing and
+        // reads back as `null`. CONTRACT: `CreateAssetInput.createdBy`
+        // (`CreatedBy | null | undefined`), src/data/asset-repo.ts.
         const extAsset = await repo.create({
           name: title ?? name ?? extFallbackName,
           description,
           tags,
-          ...(tags !== undefined ? { tagsAddedBy: tagActorFrom(request) } : {})
+          ...(tags !== undefined ? { tagsAddedBy: tagActorFrom(request) } : {}),
+          createdBy: createdByFrom(request)
         });
         // Audit: asset created (issue #999, instrumentation convention of #564).
         // Same shape as POST / (assets.ts:2762-2772) — one entry, targetId = the
@@ -4745,11 +4763,18 @@ export const assetsRouter: FastifyPluginAsync<AssetsRouterOptions> = async (fast
       // the acting principal, so provenance does not depend on which ingest
       // branch served the request. CONTRACT: `CreateAssetInput.tagsAddedBy`,
       // src/data/asset-repo.ts:872.
+      //
+      // Immutable creator (issue #1370): recorded here for the SAME reason and by
+      // the SAME `createdByFrom` -> `getActingPrincipal` mechanism as the
+      // external-backend branch above and `POST /`, so which ingest branch served
+      // the request cannot change who the asset says created it. CONTRACT:
+      // `CreateAssetInput.createdBy`, src/data/asset-repo.ts.
       const asset = await repo.create({
         name: title ?? name ?? fallbackName,
         description,
         tags,
-        ...(tags !== undefined ? { tagsAddedBy: tagActorFrom(request) } : {})
+        ...(tags !== undefined ? { tagsAddedBy: tagActorFrom(request) } : {}),
+        createdBy: createdByFrom(request)
       });
       // Audit: asset created (issue #999). Identical shape + placement to the
       // external-backend branch above and to POST / (assets.ts:2762-2772), so an

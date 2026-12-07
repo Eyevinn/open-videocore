@@ -587,6 +587,29 @@ export const assetUploadRouter: FastifyPluginAsync<AssetUploadRouterOptions> = a
       // the pre-transcode size comparison forever (see
       // finalizedSourceSizeBytes above).
       const sourceSizeBytes = await finalizedSourceSizeBytes(storage, objectKey, request.log);
+      // Immutable creator (issue #1370, completing #1369). CHOSEN BEHAVIOUR:
+      // completing a multipart upload records NOTHING about who completed it —
+      // `createdBy` keeps the principal that CREATED the asset, which on this flow
+      // is the principal that initiated the upload.
+      //
+      // Why that is the right answer rather than a missing one: this route is not
+      // an asset-creating path. The asset must already exist (it is loaded above,
+      // or 404), it was created by `POST /api/v1/assets` — which records the
+      // acting principal via `createdByFrom` -> `getActingPrincipal`
+      // (src/routes/assets.ts, src/auth/principal.ts) — and `/:id/multipart/
+      // initiate` + the part URLs are issued against that same asset. So the
+      // initiator and the completer CAN be told apart, and the initiator is the
+      // one already on record; writing the completer here would overwrite the
+      // creator with the last writer and would be a second mechanism for a field
+      // the contract defines as captured once at creation time.
+      //
+      // That is enforced, not merely observed: `UpdateAssetInput`
+      // (src/data/asset-repo.ts) has NO `createdBy` member, so this patch has
+      // nowhere to write one, and both repository tiers re-assert the stored value
+      // on every patch (`next.createdBy = existing.createdBy` —
+      // src/data/asset-repo.ts, src/data/couch-asset-repo.ts). The patch below is
+      // therefore creator-preserving by construction even when a different
+      // principal finishes someone else's upload.
       await repo.update(asset.id, { objectKey, sourceSizeBytes });
       return reply.code(200).send({ id: asset.id, status: asset.status });
     }

@@ -395,9 +395,37 @@ export class WatchFolderService {
       // onObjectStored (AsyncLocalStorage propagates along the async chain).
       await this.runInStackContext(async () => {
         const name = parsed.localKey.split('/').pop() || parsed.localKey;
+        // Immutable creator (issue #1370, completing #1369). CHOSEN BEHAVIOUR:
+        // watch-folder ingest records `createdBy: null`, written EXPLICITLY here
+        // so it reads as a decision rather than an omission.
+        //
+        // Why null and not a principal: there is no calling principal on this
+        // path (a bucket notification or a poll tick, not a request — so
+        // `getActingPrincipal`, the single mechanism the request-bound create
+        // paths use, has no request to resolve), AND the configuration that owns
+        // the watcher names no service principal to fall back on. Verified
+        // against the whole config surface: `WatchFolderOptions` (this file) has
+        // no principal/owner member; the boot wiring is environment-only
+        // (`WATCH_FOLDER_ENABLED` + `MINIO_URL`, see watchFolderEnabled and
+        // WATCH_FOLDER_STORAGE_ENV_VAR above, wired in src/main.ts) and the
+        // per-stack wiring passes only client/bucket
+        // (`reconcileWatchFolders`, src/services/watch-folder-wiring.ts); the
+        // per-bucket toggle route is a transient in-memory switch over
+        // `setBucket`/`start`/`stop` that persists no owner
+        // (src/routes/storage.ts). Inventing an id here ("system", the operator
+        // principal) would fabricate an identity the auth model does not define
+        // (ADR-018 decision 1 / the #551 spike) — the same reason the audit model
+        // records a system-origin mutation with `principalId: null`
+        // (`originActor`, src/data/audit-emit.ts).
+        //
+        // CONTRACT: `CreateAssetInput.createdBy` (`CreatedBy | null |
+        // undefined`) and `normalizeCreatedBy` (src/data/asset-repo.ts) — `null`
+        // stores NO creator, so the asset reads `createdBy: null`, the documented
+        // "no creator recorded" value on the read contract.
         const asset = await this.repo.create({
           name,
-          objectKey: parsed.localKey
+          objectKey: parsed.localKey,
+          createdBy: null
         });
         // Account the direct-drop bytes against the running total (issue #579).
         // Best-effort: a stat failure must not abort ingest (the reconciliation
