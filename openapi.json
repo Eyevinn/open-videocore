@@ -2570,6 +2570,35 @@
                         "type": "string"
                       }
                     },
+                    "tagInfo": {
+                      "type": "array",
+                      "items": {
+                        "type": "object",
+                        "properties": {
+                          "tag": {
+                            "type": "string",
+                            "description": "The tag this entry describes \u2014 one of the values in `tags`."
+                          },
+                          "addedBy": {
+                            "type": "string",
+                            "nullable": true,
+                            "description": "Identifier of the principal that attached the tag: the end-user id a trusted service caller forwarded in `X-User-Id`, or the deployment principal that authenticated the request. `null` when it is not known \u2014 a tag that predates per-tag provenance, or one attached on a path with no resolvable principal. Example: `\"u-42\"`."
+                          },
+                          "addedAt": {
+                            "type": "string",
+                            "nullable": true,
+                            "description": "RFC 3339 timestamp of when the tag was attached. `null` when it is not known; no timestamp is ever backfilled for a tag that predates per-tag provenance. Example: `\"2026-06-01T09:30:00.000Z\"`."
+                          }
+                        },
+                        "required": [
+                          "tag",
+                          "addedBy",
+                          "addedAt"
+                        ],
+                        "additionalProperties": false
+                      },
+                      "description": "Who attached each of the asset's tags, and when \u2014 one entry per value in `tags`, in the same order. Read-only and derived: `tags` remains the sole source of truth for membership and is unchanged by this field. Absent exactly when `tags` is absent. Re-adding a tag that is already present does not change its entry. Example: `[{\"tag\":\"news\",\"addedBy\":\"u-42\",\"addedAt\":\"2026-06-01T09:30:00.000Z\"},{\"tag\":\"archive\",\"addedBy\":null,\"addedAt\":null}]`."
+                    },
                     "retention": {
                       "type": "object",
                       "properties": {
@@ -3184,6 +3213,35 @@
                             "items": {
                               "type": "string"
                             }
+                          },
+                          "tagInfo": {
+                            "type": "array",
+                            "items": {
+                              "type": "object",
+                              "properties": {
+                                "tag": {
+                                  "type": "string",
+                                  "description": "The tag this entry describes \u2014 one of the values in `tags`."
+                                },
+                                "addedBy": {
+                                  "type": "string",
+                                  "nullable": true,
+                                  "description": "Identifier of the principal that attached the tag: the end-user id a trusted service caller forwarded in `X-User-Id`, or the deployment principal that authenticated the request. `null` when it is not known \u2014 a tag that predates per-tag provenance, or one attached on a path with no resolvable principal. Example: `\"u-42\"`."
+                                },
+                                "addedAt": {
+                                  "type": "string",
+                                  "nullable": true,
+                                  "description": "RFC 3339 timestamp of when the tag was attached. `null` when it is not known; no timestamp is ever backfilled for a tag that predates per-tag provenance. Example: `\"2026-06-01T09:30:00.000Z\"`."
+                                }
+                              },
+                              "required": [
+                                "tag",
+                                "addedBy",
+                                "addedAt"
+                              ],
+                              "additionalProperties": false
+                            },
+                            "description": "Who attached each of the asset's tags, and when \u2014 one entry per value in `tags`, in the same order. Read-only and derived: `tags` remains the sole source of truth for membership and is unchanged by this field. Absent exactly when `tags` is absent. Re-adding a tag that is already present does not change its entry. Example: `[{\"tag\":\"news\",\"addedBy\":\"u-42\",\"addedAt\":\"2026-06-01T09:30:00.000Z\"},{\"tag\":\"archive\",\"addedBy\":null,\"addedAt\":null}]`."
                           },
                           "retention": {
                             "type": "object",
@@ -3943,6 +4001,35 @@
                               "type": "string"
                             }
                           },
+                          "tagInfo": {
+                            "type": "array",
+                            "items": {
+                              "type": "object",
+                              "properties": {
+                                "tag": {
+                                  "type": "string",
+                                  "description": "The tag this entry describes \u2014 one of the values in `tags`."
+                                },
+                                "addedBy": {
+                                  "type": "string",
+                                  "nullable": true,
+                                  "description": "Identifier of the principal that attached the tag: the end-user id a trusted service caller forwarded in `X-User-Id`, or the deployment principal that authenticated the request. `null` when it is not known \u2014 a tag that predates per-tag provenance, or one attached on a path with no resolvable principal. Example: `\"u-42\"`."
+                                },
+                                "addedAt": {
+                                  "type": "string",
+                                  "nullable": true,
+                                  "description": "RFC 3339 timestamp of when the tag was attached. `null` when it is not known; no timestamp is ever backfilled for a tag that predates per-tag provenance. Example: `\"2026-06-01T09:30:00.000Z\"`."
+                                }
+                              },
+                              "required": [
+                                "tag",
+                                "addedBy",
+                                "addedAt"
+                              ],
+                              "additionalProperties": false
+                            },
+                            "description": "Who attached each of the asset's tags, and when \u2014 one entry per value in `tags`, in the same order. Read-only and derived: `tags` remains the sole source of truth for membership and is unchanged by this field. Absent exactly when `tags` is absent. Re-adding a tag that is already present does not change its entry. Example: `[{\"tag\":\"news\",\"addedBy\":\"u-42\",\"addedAt\":\"2026-06-01T09:30:00.000Z\"},{\"tag\":\"archive\",\"addedBy\":null,\"addedAt\":null}]`."
+                          },
                           "retention": {
                             "type": "object",
                             "properties": {
@@ -4523,6 +4610,35 @@
                             "items": {
                               "type": "string"
                             }
+                          },
+                          "tagInfo": {
+                            "type": "array",
+                            "items": {
+                              "type": "object",
+                              "properties": {
+                                "tag": {
+                                  "type": "string",
+                                  "description": "The tag this entry describes \u2014 one of the values in `tags`."
+                                },
+                                "addedBy": {
+                                  "type": "string",
+                                  "nullable": true,
+                                  "description": "Identifier of the principal that attached the tag: the end-user id a trusted service caller forwarded in `X-User-Id`, or the deployment principal that authenticated the request. `null` when it is not known \u2014 a tag that predates per-tag provenance, or one attached on a path with no resolvable principal. Example: `\"u-42\"`."
+                                },
+                                "addedAt": {
+                                  "type": "string",
+                                  "nullable": true,
+                                  "description": "RFC 3339 timestamp of when the tag was attached. `null` when it is not known; no timestamp is ever backfilled for a tag that predates per-tag provenance. Example: `\"2026-06-01T09:30:00.000Z\"`."
+                                }
+                              },
+                              "required": [
+                                "tag",
+                                "addedBy",
+                                "addedAt"
+                              ],
+                              "additionalProperties": false
+                            },
+                            "description": "Who attached each of the asset's tags, and when \u2014 one entry per value in `tags`, in the same order. Read-only and derived: `tags` remains the sole source of truth for membership and is unchanged by this field. Absent exactly when `tags` is absent. Re-adding a tag that is already present does not change its entry. Example: `[{\"tag\":\"news\",\"addedBy\":\"u-42\",\"addedAt\":\"2026-06-01T09:30:00.000Z\"},{\"tag\":\"archive\",\"addedBy\":null,\"addedAt\":null}]`."
                           },
                           "retention": {
                             "type": "object",
@@ -5180,6 +5296,35 @@
                         "type": "string"
                       }
                     },
+                    "tagInfo": {
+                      "type": "array",
+                      "items": {
+                        "type": "object",
+                        "properties": {
+                          "tag": {
+                            "type": "string",
+                            "description": "The tag this entry describes \u2014 one of the values in `tags`."
+                          },
+                          "addedBy": {
+                            "type": "string",
+                            "nullable": true,
+                            "description": "Identifier of the principal that attached the tag: the end-user id a trusted service caller forwarded in `X-User-Id`, or the deployment principal that authenticated the request. `null` when it is not known \u2014 a tag that predates per-tag provenance, or one attached on a path with no resolvable principal. Example: `\"u-42\"`."
+                          },
+                          "addedAt": {
+                            "type": "string",
+                            "nullable": true,
+                            "description": "RFC 3339 timestamp of when the tag was attached. `null` when it is not known; no timestamp is ever backfilled for a tag that predates per-tag provenance. Example: `\"2026-06-01T09:30:00.000Z\"`."
+                          }
+                        },
+                        "required": [
+                          "tag",
+                          "addedBy",
+                          "addedAt"
+                        ],
+                        "additionalProperties": false
+                      },
+                      "description": "Who attached each of the asset's tags, and when \u2014 one entry per value in `tags`, in the same order. Read-only and derived: `tags` remains the sole source of truth for membership and is unchanged by this field. Absent exactly when `tags` is absent. Re-adding a tag that is already present does not change its entry. Example: `[{\"tag\":\"news\",\"addedBy\":\"u-42\",\"addedAt\":\"2026-06-01T09:30:00.000Z\"},{\"tag\":\"archive\",\"addedBy\":null,\"addedAt\":null}]`."
+                    },
                     "retention": {
                       "type": "object",
                       "properties": {
@@ -5811,6 +5956,35 @@
                       "items": {
                         "type": "string"
                       }
+                    },
+                    "tagInfo": {
+                      "type": "array",
+                      "items": {
+                        "type": "object",
+                        "properties": {
+                          "tag": {
+                            "type": "string",
+                            "description": "The tag this entry describes \u2014 one of the values in `tags`."
+                          },
+                          "addedBy": {
+                            "type": "string",
+                            "nullable": true,
+                            "description": "Identifier of the principal that attached the tag: the end-user id a trusted service caller forwarded in `X-User-Id`, or the deployment principal that authenticated the request. `null` when it is not known \u2014 a tag that predates per-tag provenance, or one attached on a path with no resolvable principal. Example: `\"u-42\"`."
+                          },
+                          "addedAt": {
+                            "type": "string",
+                            "nullable": true,
+                            "description": "RFC 3339 timestamp of when the tag was attached. `null` when it is not known; no timestamp is ever backfilled for a tag that predates per-tag provenance. Example: `\"2026-06-01T09:30:00.000Z\"`."
+                          }
+                        },
+                        "required": [
+                          "tag",
+                          "addedBy",
+                          "addedAt"
+                        ],
+                        "additionalProperties": false
+                      },
+                      "description": "Who attached each of the asset's tags, and when \u2014 one entry per value in `tags`, in the same order. Read-only and derived: `tags` remains the sole source of truth for membership and is unchanged by this field. Absent exactly when `tags` is absent. Re-adding a tag that is already present does not change its entry. Example: `[{\"tag\":\"news\",\"addedBy\":\"u-42\",\"addedAt\":\"2026-06-01T09:30:00.000Z\"},{\"tag\":\"archive\",\"addedBy\":null,\"addedAt\":null}]`."
                     },
                     "retention": {
                       "type": "object",
@@ -6625,6 +6799,35 @@
                         "type": "string"
                       }
                     },
+                    "tagInfo": {
+                      "type": "array",
+                      "items": {
+                        "type": "object",
+                        "properties": {
+                          "tag": {
+                            "type": "string",
+                            "description": "The tag this entry describes \u2014 one of the values in `tags`."
+                          },
+                          "addedBy": {
+                            "type": "string",
+                            "nullable": true,
+                            "description": "Identifier of the principal that attached the tag: the end-user id a trusted service caller forwarded in `X-User-Id`, or the deployment principal that authenticated the request. `null` when it is not known \u2014 a tag that predates per-tag provenance, or one attached on a path with no resolvable principal. Example: `\"u-42\"`."
+                          },
+                          "addedAt": {
+                            "type": "string",
+                            "nullable": true,
+                            "description": "RFC 3339 timestamp of when the tag was attached. `null` when it is not known; no timestamp is ever backfilled for a tag that predates per-tag provenance. Example: `\"2026-06-01T09:30:00.000Z\"`."
+                          }
+                        },
+                        "required": [
+                          "tag",
+                          "addedBy",
+                          "addedAt"
+                        ],
+                        "additionalProperties": false
+                      },
+                      "description": "Who attached each of the asset's tags, and when \u2014 one entry per value in `tags`, in the same order. Read-only and derived: `tags` remains the sole source of truth for membership and is unchanged by this field. Absent exactly when `tags` is absent. Re-adding a tag that is already present does not change its entry. Example: `[{\"tag\":\"news\",\"addedBy\":\"u-42\",\"addedAt\":\"2026-06-01T09:30:00.000Z\"},{\"tag\":\"archive\",\"addedBy\":null,\"addedAt\":null}]`."
+                    },
                     "retention": {
                       "type": "object",
                       "properties": {
@@ -7225,6 +7428,35 @@
                       "items": {
                         "type": "string"
                       }
+                    },
+                    "tagInfo": {
+                      "type": "array",
+                      "items": {
+                        "type": "object",
+                        "properties": {
+                          "tag": {
+                            "type": "string",
+                            "description": "The tag this entry describes \u2014 one of the values in `tags`."
+                          },
+                          "addedBy": {
+                            "type": "string",
+                            "nullable": true,
+                            "description": "Identifier of the principal that attached the tag: the end-user id a trusted service caller forwarded in `X-User-Id`, or the deployment principal that authenticated the request. `null` when it is not known \u2014 a tag that predates per-tag provenance, or one attached on a path with no resolvable principal. Example: `\"u-42\"`."
+                          },
+                          "addedAt": {
+                            "type": "string",
+                            "nullable": true,
+                            "description": "RFC 3339 timestamp of when the tag was attached. `null` when it is not known; no timestamp is ever backfilled for a tag that predates per-tag provenance. Example: `\"2026-06-01T09:30:00.000Z\"`."
+                          }
+                        },
+                        "required": [
+                          "tag",
+                          "addedBy",
+                          "addedAt"
+                        ],
+                        "additionalProperties": false
+                      },
+                      "description": "Who attached each of the asset's tags, and when \u2014 one entry per value in `tags`, in the same order. Read-only and derived: `tags` remains the sole source of truth for membership and is unchanged by this field. Absent exactly when `tags` is absent. Re-adding a tag that is already present does not change its entry. Example: `[{\"tag\":\"news\",\"addedBy\":\"u-42\",\"addedAt\":\"2026-06-01T09:30:00.000Z\"},{\"tag\":\"archive\",\"addedBy\":null,\"addedAt\":null}]`."
                     },
                     "retention": {
                       "type": "object",
@@ -7874,6 +8106,35 @@
                       "items": {
                         "type": "string"
                       }
+                    },
+                    "tagInfo": {
+                      "type": "array",
+                      "items": {
+                        "type": "object",
+                        "properties": {
+                          "tag": {
+                            "type": "string",
+                            "description": "The tag this entry describes \u2014 one of the values in `tags`."
+                          },
+                          "addedBy": {
+                            "type": "string",
+                            "nullable": true,
+                            "description": "Identifier of the principal that attached the tag: the end-user id a trusted service caller forwarded in `X-User-Id`, or the deployment principal that authenticated the request. `null` when it is not known \u2014 a tag that predates per-tag provenance, or one attached on a path with no resolvable principal. Example: `\"u-42\"`."
+                          },
+                          "addedAt": {
+                            "type": "string",
+                            "nullable": true,
+                            "description": "RFC 3339 timestamp of when the tag was attached. `null` when it is not known; no timestamp is ever backfilled for a tag that predates per-tag provenance. Example: `\"2026-06-01T09:30:00.000Z\"`."
+                          }
+                        },
+                        "required": [
+                          "tag",
+                          "addedBy",
+                          "addedAt"
+                        ],
+                        "additionalProperties": false
+                      },
+                      "description": "Who attached each of the asset's tags, and when \u2014 one entry per value in `tags`, in the same order. Read-only and derived: `tags` remains the sole source of truth for membership and is unchanged by this field. Absent exactly when `tags` is absent. Re-adding a tag that is already present does not change its entry. Example: `[{\"tag\":\"news\",\"addedBy\":\"u-42\",\"addedAt\":\"2026-06-01T09:30:00.000Z\"},{\"tag\":\"archive\",\"addedBy\":null,\"addedAt\":null}]`."
                     },
                     "retention": {
                       "type": "object",
@@ -8622,6 +8883,35 @@
                             "items": {
                               "type": "string"
                             }
+                          },
+                          "tagInfo": {
+                            "type": "array",
+                            "items": {
+                              "type": "object",
+                              "properties": {
+                                "tag": {
+                                  "type": "string",
+                                  "description": "The tag this entry describes \u2014 one of the values in `tags`."
+                                },
+                                "addedBy": {
+                                  "type": "string",
+                                  "nullable": true,
+                                  "description": "Identifier of the principal that attached the tag: the end-user id a trusted service caller forwarded in `X-User-Id`, or the deployment principal that authenticated the request. `null` when it is not known \u2014 a tag that predates per-tag provenance, or one attached on a path with no resolvable principal. Example: `\"u-42\"`."
+                                },
+                                "addedAt": {
+                                  "type": "string",
+                                  "nullable": true,
+                                  "description": "RFC 3339 timestamp of when the tag was attached. `null` when it is not known; no timestamp is ever backfilled for a tag that predates per-tag provenance. Example: `\"2026-06-01T09:30:00.000Z\"`."
+                                }
+                              },
+                              "required": [
+                                "tag",
+                                "addedBy",
+                                "addedAt"
+                              ],
+                              "additionalProperties": false
+                            },
+                            "description": "Who attached each of the asset's tags, and when \u2014 one entry per value in `tags`, in the same order. Read-only and derived: `tags` remains the sole source of truth for membership and is unchanged by this field. Absent exactly when `tags` is absent. Re-adding a tag that is already present does not change its entry. Example: `[{\"tag\":\"news\",\"addedBy\":\"u-42\",\"addedAt\":\"2026-06-01T09:30:00.000Z\"},{\"tag\":\"archive\",\"addedBy\":null,\"addedAt\":null}]`."
                           },
                           "retention": {
                             "type": "object",
@@ -12094,6 +12384,35 @@
                         "type": "string"
                       }
                     },
+                    "tagInfo": {
+                      "type": "array",
+                      "items": {
+                        "type": "object",
+                        "properties": {
+                          "tag": {
+                            "type": "string",
+                            "description": "The tag this entry describes \u2014 one of the values in `tags`."
+                          },
+                          "addedBy": {
+                            "type": "string",
+                            "nullable": true,
+                            "description": "Identifier of the principal that attached the tag: the end-user id a trusted service caller forwarded in `X-User-Id`, or the deployment principal that authenticated the request. `null` when it is not known \u2014 a tag that predates per-tag provenance, or one attached on a path with no resolvable principal. Example: `\"u-42\"`."
+                          },
+                          "addedAt": {
+                            "type": "string",
+                            "nullable": true,
+                            "description": "RFC 3339 timestamp of when the tag was attached. `null` when it is not known; no timestamp is ever backfilled for a tag that predates per-tag provenance. Example: `\"2026-06-01T09:30:00.000Z\"`."
+                          }
+                        },
+                        "required": [
+                          "tag",
+                          "addedBy",
+                          "addedAt"
+                        ],
+                        "additionalProperties": false
+                      },
+                      "description": "Who attached each of the asset's tags, and when \u2014 one entry per value in `tags`, in the same order. Read-only and derived: `tags` remains the sole source of truth for membership and is unchanged by this field. Absent exactly when `tags` is absent. Re-adding a tag that is already present does not change its entry. Example: `[{\"tag\":\"news\",\"addedBy\":\"u-42\",\"addedAt\":\"2026-06-01T09:30:00.000Z\"},{\"tag\":\"archive\",\"addedBy\":null,\"addedAt\":null}]`."
+                    },
                     "retention": {
                       "type": "object",
                       "properties": {
@@ -13057,6 +13376,35 @@
                         "type": "string"
                       }
                     },
+                    "tagInfo": {
+                      "type": "array",
+                      "items": {
+                        "type": "object",
+                        "properties": {
+                          "tag": {
+                            "type": "string",
+                            "description": "The tag this entry describes \u2014 one of the values in `tags`."
+                          },
+                          "addedBy": {
+                            "type": "string",
+                            "nullable": true,
+                            "description": "Identifier of the principal that attached the tag: the end-user id a trusted service caller forwarded in `X-User-Id`, or the deployment principal that authenticated the request. `null` when it is not known \u2014 a tag that predates per-tag provenance, or one attached on a path with no resolvable principal. Example: `\"u-42\"`."
+                          },
+                          "addedAt": {
+                            "type": "string",
+                            "nullable": true,
+                            "description": "RFC 3339 timestamp of when the tag was attached. `null` when it is not known; no timestamp is ever backfilled for a tag that predates per-tag provenance. Example: `\"2026-06-01T09:30:00.000Z\"`."
+                          }
+                        },
+                        "required": [
+                          "tag",
+                          "addedBy",
+                          "addedAt"
+                        ],
+                        "additionalProperties": false
+                      },
+                      "description": "Who attached each of the asset's tags, and when \u2014 one entry per value in `tags`, in the same order. Read-only and derived: `tags` remains the sole source of truth for membership and is unchanged by this field. Absent exactly when `tags` is absent. Re-adding a tag that is already present does not change its entry. Example: `[{\"tag\":\"news\",\"addedBy\":\"u-42\",\"addedAt\":\"2026-06-01T09:30:00.000Z\"},{\"tag\":\"archive\",\"addedBy\":null,\"addedAt\":null}]`."
+                    },
                     "retention": {
                       "type": "object",
                       "properties": {
@@ -13930,6 +14278,35 @@
                         "type": "string"
                       }
                     },
+                    "tagInfo": {
+                      "type": "array",
+                      "items": {
+                        "type": "object",
+                        "properties": {
+                          "tag": {
+                            "type": "string",
+                            "description": "The tag this entry describes \u2014 one of the values in `tags`."
+                          },
+                          "addedBy": {
+                            "type": "string",
+                            "nullable": true,
+                            "description": "Identifier of the principal that attached the tag: the end-user id a trusted service caller forwarded in `X-User-Id`, or the deployment principal that authenticated the request. `null` when it is not known \u2014 a tag that predates per-tag provenance, or one attached on a path with no resolvable principal. Example: `\"u-42\"`."
+                          },
+                          "addedAt": {
+                            "type": "string",
+                            "nullable": true,
+                            "description": "RFC 3339 timestamp of when the tag was attached. `null` when it is not known; no timestamp is ever backfilled for a tag that predates per-tag provenance. Example: `\"2026-06-01T09:30:00.000Z\"`."
+                          }
+                        },
+                        "required": [
+                          "tag",
+                          "addedBy",
+                          "addedAt"
+                        ],
+                        "additionalProperties": false
+                      },
+                      "description": "Who attached each of the asset's tags, and when \u2014 one entry per value in `tags`, in the same order. Read-only and derived: `tags` remains the sole source of truth for membership and is unchanged by this field. Absent exactly when `tags` is absent. Re-adding a tag that is already present does not change its entry. Example: `[{\"tag\":\"news\",\"addedBy\":\"u-42\",\"addedAt\":\"2026-06-01T09:30:00.000Z\"},{\"tag\":\"archive\",\"addedBy\":null,\"addedAt\":null}]`."
+                    },
                     "retention": {
                       "type": "object",
                       "properties": {
@@ -14555,6 +14932,7 @@
     },
     "/api/v1/assets/{id}/tags": {
       "post": {
+        "description": "Attach one or more tags to the asset. Existing tags are kept and the resulting list is deduplicated (first-seen order), so the call is idempotent. Every tag that is NEW on the asset records who attached it and when; a tag that is already present keeps the provenance it has. The actor is the end-user id forwarded in `X-User-Id` by a trusted fronting service, or otherwise the authenticated deployment principal. Read the result back as `tagInfo` on any asset read.",
         "requestBody": {
           "required": true,
           "content": {
@@ -14589,6 +14967,15 @@
             "in": "path",
             "name": "id",
             "required": true
+          },
+          {
+            "schema": {
+              "type": "string"
+            },
+            "in": "header",
+            "name": "x-user-id",
+            "required": false,
+            "description": "End-user identity a TRUSTED fronting service (e.g. a back-end-for-frontend) asserts on behalf of the person acting, recorded as `tagInfo[].addedBy` for every tag this request attaches. Honoured only when the deployment declares its fronting layer trusted (`OVC_TRUST_ROLE_HEADER=true`); a direct caller's value is stripped at the trust boundary and the authenticated deployment principal is recorded instead. An absent, or invalid, value is ignored rather than rejected \u2014 it never fails the tag write. Example: `u-42`."
           }
         ],
         "responses": {
@@ -15066,6 +15453,35 @@
                       "items": {
                         "type": "string"
                       }
+                    },
+                    "tagInfo": {
+                      "type": "array",
+                      "items": {
+                        "type": "object",
+                        "properties": {
+                          "tag": {
+                            "type": "string",
+                            "description": "The tag this entry describes \u2014 one of the values in `tags`."
+                          },
+                          "addedBy": {
+                            "type": "string",
+                            "nullable": true,
+                            "description": "Identifier of the principal that attached the tag: the end-user id a trusted service caller forwarded in `X-User-Id`, or the deployment principal that authenticated the request. `null` when it is not known \u2014 a tag that predates per-tag provenance, or one attached on a path with no resolvable principal. Example: `\"u-42\"`."
+                          },
+                          "addedAt": {
+                            "type": "string",
+                            "nullable": true,
+                            "description": "RFC 3339 timestamp of when the tag was attached. `null` when it is not known; no timestamp is ever backfilled for a tag that predates per-tag provenance. Example: `\"2026-06-01T09:30:00.000Z\"`."
+                          }
+                        },
+                        "required": [
+                          "tag",
+                          "addedBy",
+                          "addedAt"
+                        ],
+                        "additionalProperties": false
+                      },
+                      "description": "Who attached each of the asset's tags, and when \u2014 one entry per value in `tags`, in the same order. Read-only and derived: `tags` remains the sole source of truth for membership and is unchanged by this field. Absent exactly when `tags` is absent. Re-adding a tag that is already present does not change its entry. Example: `[{\"tag\":\"news\",\"addedBy\":\"u-42\",\"addedAt\":\"2026-06-01T09:30:00.000Z\"},{\"tag\":\"archive\",\"addedBy\":null,\"addedAt\":null}]`."
                     },
                     "retention": {
                       "type": "object",
@@ -15654,6 +16070,35 @@
                       "items": {
                         "type": "string"
                       }
+                    },
+                    "tagInfo": {
+                      "type": "array",
+                      "items": {
+                        "type": "object",
+                        "properties": {
+                          "tag": {
+                            "type": "string",
+                            "description": "The tag this entry describes \u2014 one of the values in `tags`."
+                          },
+                          "addedBy": {
+                            "type": "string",
+                            "nullable": true,
+                            "description": "Identifier of the principal that attached the tag: the end-user id a trusted service caller forwarded in `X-User-Id`, or the deployment principal that authenticated the request. `null` when it is not known \u2014 a tag that predates per-tag provenance, or one attached on a path with no resolvable principal. Example: `\"u-42\"`."
+                          },
+                          "addedAt": {
+                            "type": "string",
+                            "nullable": true,
+                            "description": "RFC 3339 timestamp of when the tag was attached. `null` when it is not known; no timestamp is ever backfilled for a tag that predates per-tag provenance. Example: `\"2026-06-01T09:30:00.000Z\"`."
+                          }
+                        },
+                        "required": [
+                          "tag",
+                          "addedBy",
+                          "addedAt"
+                        ],
+                        "additionalProperties": false
+                      },
+                      "description": "Who attached each of the asset's tags, and when \u2014 one entry per value in `tags`, in the same order. Read-only and derived: `tags` remains the sole source of truth for membership and is unchanged by this field. Absent exactly when `tags` is absent. Re-adding a tag that is already present does not change its entry. Example: `[{\"tag\":\"news\",\"addedBy\":\"u-42\",\"addedAt\":\"2026-06-01T09:30:00.000Z\"},{\"tag\":\"archive\",\"addedBy\":null,\"addedAt\":null}]`."
                     },
                     "retention": {
                       "type": "object",
@@ -16334,6 +16779,35 @@
                       "items": {
                         "type": "string"
                       }
+                    },
+                    "tagInfo": {
+                      "type": "array",
+                      "items": {
+                        "type": "object",
+                        "properties": {
+                          "tag": {
+                            "type": "string",
+                            "description": "The tag this entry describes \u2014 one of the values in `tags`."
+                          },
+                          "addedBy": {
+                            "type": "string",
+                            "nullable": true,
+                            "description": "Identifier of the principal that attached the tag: the end-user id a trusted service caller forwarded in `X-User-Id`, or the deployment principal that authenticated the request. `null` when it is not known \u2014 a tag that predates per-tag provenance, or one attached on a path with no resolvable principal. Example: `\"u-42\"`."
+                          },
+                          "addedAt": {
+                            "type": "string",
+                            "nullable": true,
+                            "description": "RFC 3339 timestamp of when the tag was attached. `null` when it is not known; no timestamp is ever backfilled for a tag that predates per-tag provenance. Example: `\"2026-06-01T09:30:00.000Z\"`."
+                          }
+                        },
+                        "required": [
+                          "tag",
+                          "addedBy",
+                          "addedAt"
+                        ],
+                        "additionalProperties": false
+                      },
+                      "description": "Who attached each of the asset's tags, and when \u2014 one entry per value in `tags`, in the same order. Read-only and derived: `tags` remains the sole source of truth for membership and is unchanged by this field. Absent exactly when `tags` is absent. Re-adding a tag that is already present does not change its entry. Example: `[{\"tag\":\"news\",\"addedBy\":\"u-42\",\"addedAt\":\"2026-06-01T09:30:00.000Z\"},{\"tag\":\"archive\",\"addedBy\":null,\"addedAt\":null}]`."
                     },
                     "retention": {
                       "type": "object",
@@ -17131,6 +17605,35 @@
                         "type": "string"
                       }
                     },
+                    "tagInfo": {
+                      "type": "array",
+                      "items": {
+                        "type": "object",
+                        "properties": {
+                          "tag": {
+                            "type": "string",
+                            "description": "The tag this entry describes \u2014 one of the values in `tags`."
+                          },
+                          "addedBy": {
+                            "type": "string",
+                            "nullable": true,
+                            "description": "Identifier of the principal that attached the tag: the end-user id a trusted service caller forwarded in `X-User-Id`, or the deployment principal that authenticated the request. `null` when it is not known \u2014 a tag that predates per-tag provenance, or one attached on a path with no resolvable principal. Example: `\"u-42\"`."
+                          },
+                          "addedAt": {
+                            "type": "string",
+                            "nullable": true,
+                            "description": "RFC 3339 timestamp of when the tag was attached. `null` when it is not known; no timestamp is ever backfilled for a tag that predates per-tag provenance. Example: `\"2026-06-01T09:30:00.000Z\"`."
+                          }
+                        },
+                        "required": [
+                          "tag",
+                          "addedBy",
+                          "addedAt"
+                        ],
+                        "additionalProperties": false
+                      },
+                      "description": "Who attached each of the asset's tags, and when \u2014 one entry per value in `tags`, in the same order. Read-only and derived: `tags` remains the sole source of truth for membership and is unchanged by this field. Absent exactly when `tags` is absent. Re-adding a tag that is already present does not change its entry. Example: `[{\"tag\":\"news\",\"addedBy\":\"u-42\",\"addedAt\":\"2026-06-01T09:30:00.000Z\"},{\"tag\":\"archive\",\"addedBy\":null,\"addedAt\":null}]`."
+                    },
                     "retention": {
                       "type": "object",
                       "properties": {
@@ -17707,6 +18210,35 @@
                       "items": {
                         "type": "string"
                       }
+                    },
+                    "tagInfo": {
+                      "type": "array",
+                      "items": {
+                        "type": "object",
+                        "properties": {
+                          "tag": {
+                            "type": "string",
+                            "description": "The tag this entry describes \u2014 one of the values in `tags`."
+                          },
+                          "addedBy": {
+                            "type": "string",
+                            "nullable": true,
+                            "description": "Identifier of the principal that attached the tag: the end-user id a trusted service caller forwarded in `X-User-Id`, or the deployment principal that authenticated the request. `null` when it is not known \u2014 a tag that predates per-tag provenance, or one attached on a path with no resolvable principal. Example: `\"u-42\"`."
+                          },
+                          "addedAt": {
+                            "type": "string",
+                            "nullable": true,
+                            "description": "RFC 3339 timestamp of when the tag was attached. `null` when it is not known; no timestamp is ever backfilled for a tag that predates per-tag provenance. Example: `\"2026-06-01T09:30:00.000Z\"`."
+                          }
+                        },
+                        "required": [
+                          "tag",
+                          "addedBy",
+                          "addedAt"
+                        ],
+                        "additionalProperties": false
+                      },
+                      "description": "Who attached each of the asset's tags, and when \u2014 one entry per value in `tags`, in the same order. Read-only and derived: `tags` remains the sole source of truth for membership and is unchanged by this field. Absent exactly when `tags` is absent. Re-adding a tag that is already present does not change its entry. Example: `[{\"tag\":\"news\",\"addedBy\":\"u-42\",\"addedAt\":\"2026-06-01T09:30:00.000Z\"},{\"tag\":\"archive\",\"addedBy\":null,\"addedAt\":null}]`."
                     },
                     "retention": {
                       "type": "object",
@@ -18286,6 +18818,35 @@
                       "items": {
                         "type": "string"
                       }
+                    },
+                    "tagInfo": {
+                      "type": "array",
+                      "items": {
+                        "type": "object",
+                        "properties": {
+                          "tag": {
+                            "type": "string",
+                            "description": "The tag this entry describes \u2014 one of the values in `tags`."
+                          },
+                          "addedBy": {
+                            "type": "string",
+                            "nullable": true,
+                            "description": "Identifier of the principal that attached the tag: the end-user id a trusted service caller forwarded in `X-User-Id`, or the deployment principal that authenticated the request. `null` when it is not known \u2014 a tag that predates per-tag provenance, or one attached on a path with no resolvable principal. Example: `\"u-42\"`."
+                          },
+                          "addedAt": {
+                            "type": "string",
+                            "nullable": true,
+                            "description": "RFC 3339 timestamp of when the tag was attached. `null` when it is not known; no timestamp is ever backfilled for a tag that predates per-tag provenance. Example: `\"2026-06-01T09:30:00.000Z\"`."
+                          }
+                        },
+                        "required": [
+                          "tag",
+                          "addedBy",
+                          "addedAt"
+                        ],
+                        "additionalProperties": false
+                      },
+                      "description": "Who attached each of the asset's tags, and when \u2014 one entry per value in `tags`, in the same order. Read-only and derived: `tags` remains the sole source of truth for membership and is unchanged by this field. Absent exactly when `tags` is absent. Re-adding a tag that is already present does not change its entry. Example: `[{\"tag\":\"news\",\"addedBy\":\"u-42\",\"addedAt\":\"2026-06-01T09:30:00.000Z\"},{\"tag\":\"archive\",\"addedBy\":null,\"addedAt\":null}]`."
                     },
                     "retention": {
                       "type": "object",
