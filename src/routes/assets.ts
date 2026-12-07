@@ -33,6 +33,10 @@ import {
   defaultStorageTiering,
   isUlid,
   normalizeTags,
+  // Per-tag provenance on the read contract (issue #1362). The ONE read helper
+  // for it lives beside the storage shape it reads; the route never re-derives
+  // the "unknown tag" fallback itself.
+  tagProvenanceFor,
   SUBTITLE_FORMATS,
   type Asset,
   type AssetAudioTrack,
@@ -105,8 +109,8 @@ import { authGate } from '../auth/middleware.js';
 // caller's (the header is stripped at the trust boundary).
 import {
   getActingPrincipal,
-  type ActingPrincipalRequest,
-  type ResolvedPrincipal
+  USER_ID_HEADER,
+  type ActingPrincipalRequest
 } from '../auth/principal.js';
 import { DEPLOYMENT_CONTEXT } from '../auth/workspace.js';
 import { InMemoryJobRepository, type JobRepository } from '../data/job-repo.js';
@@ -525,22 +529,147 @@ const metadataSchema = z.record(z.unknown());
 const tagSchema = z.string().min(1).max(128);
 const tagsSchema = z.array(tagSchema).max(128);
 
-// Acting principal recorded as a tag's `addedBy` (issue #1360).
+// Acting principal recorded as a tag's `addedBy` (issue #1360, identity source
+// widened in #1362).
 //
-// CONTRACT: `ResolvedPrincipal` / `OperatorPrincipal` in src/auth/principal.ts.
-// Per ADR-018 decision 1 and the #551 spike there is NO downstream per-request
-// user identity — every authenticated caller is the single deployment-wide
-// operator principal — so the honest actor string is that principal's `kind`
-// ('operator'). We deliberately do NOT fabricate a user id, and we do NOT
-// record the role: the role is an authorisation attribute of the request, not
-// an identity, and it can differ between two writes by the same principal.
+// CONTRACT: `getActingPrincipal(request): ActingPrincipal` with
+// `{ id: string | null; source: ActingPrincipalSource; name: string | null }`
+// (src/auth/principal.ts) — the SAME single helper `createdByFrom` below uses,
+// so "who acted on this request" has exactly one answer per request:
+//   - a TRUSTED service caller's forwarded `X-User-Id` is honoured (source
+//     'user-id-header'), so the end user the caller acts for is the actor;
+//   - a DIRECT end-user caller's header was deleted at the trust boundary
+//     (registerPrincipal's onRequest hook), so its OWN authenticated principal
+//     is recorded ('operator') and the header cannot be spoofed;
+//   - an INVALID header value falls back to the authenticated principal rather
+//     than failing the write — provenance is a side record, never a 4xx.
 //
-// Returns null when no principal is resolvable on the path (e.g. an internal
-// write, or an app assembled without the principal hook), which stores
+// Returns null only when no principal is resolvable on the path at all (e.g. an
+// internal write, or an app assembled without the principal hook), which stores
 // `addedBy: null` — the same "unknown actor" value a pre-#1360 tag reads as.
-function tagActorFrom(principal: ResolvedPrincipal | undefined): string | null {
-  return principal ? principal.principal.kind : null;
+// `ActingPrincipal.name` is deliberately NOT recorded here: `addedBy` is a
+// single actor STRING (`TagProvenance.addedBy`, src/data/asset-repo.ts), and a
+// display label is not an identity.
+function tagActorFrom(request: ActingPrincipalRequest): string | null {
+  return getActingPrincipal(request).id;
 }
+
+// Per-tag provenance on the READ contract (issue #1362).
+//
+// `tags: string[]` (issue #11) is UNCHANGED and stays the sole source of truth
+// for membership; this is a parallel array that annotates it with who attached
+// each tag and when. One entry per current tag, in the SAME order as `tags`, so
+// a client can zip the two or index this array directly.
+//
+// CONTRACT: `TagProvenance` = `{ addedBy: string | null; addedAt: string | null }`
+// and the read helper `tagProvenanceFor(asset)` — src/data/asset-repo.ts —
+// persisted at `descriptive.tagProvenance` (`TagProvenanceSchema`,
+// src/data/asset-document.ts, whose members are `z.string().nullable()`).
+// Both members are nullable because "unknown" is a real, expected state, not an
+// error: a tag attached before provenance existed, or on a write path with no
+// resolvable principal, reads `null` rather than a fabricated actor or time.
+const tagInfoSchema = z
+  .array(
+    z.object({
+      tag: z
+        .string()
+        .describe('The tag this entry describes — one of the values in `tags`.'),
+      addedBy: z
+        .string()
+        .nullable()
+        .describe(
+          'Identifier of the principal that attached the tag: the end-user id a ' +
+            'trusted service caller forwarded in `X-User-Id`, or the deployment ' +
+            'principal that authenticated the request. `null` when it is not ' +
+            'known — a tag that predates per-tag provenance, or one attached on a ' +
+            'path with no resolvable principal. Example: `"u-42"`.'
+        ),
+      addedAt: z
+        .string()
+        .nullable()
+        .describe(
+          'RFC 3339 timestamp of when the tag was attached. `null` when it is ' +
+            'not known; no timestamp is ever backfilled for a tag that predates ' +
+            'per-tag provenance. Example: `"2026-06-01T09:30:00.000Z"`.'
+        )
+    })
+  )
+  .describe(
+    'Who attached each of the asset\'s tags, and when — one entry per value in ' +
+      '`tags`, in the same order. Read-only and derived: `tags` remains the sole ' +
+      'source of truth for membership and is unchanged by this field. Absent ' +
+      'exactly when `tags` is absent. Re-adding a tag that is already present ' +
+      'does not change its entry. Example: ' +
+      '`[{"tag":"news","addedBy":"u-42","addedAt":"2026-06-01T09:30:00.000Z"},' +
+      '{"tag":"archive","addedBy":null,"addedAt":null}]`.'
+  );
+
+// The read-contract shape of one `tagInfo` entry (issue #1362), inferred from
+// the published schema above so the projection below cannot drift from it.
+type TagInfoEntry = z.infer<typeof tagInfoSchema>[number];
+
+// Project `tagInfo` for an asset about to be serialized (issue #1362). PURE: no
+// I/O, no mutation — it only reads `tags` + `tagProvenance` off the asset.
+//
+// Mirrors `tags` exactly: `undefined` (member omitted) when the asset carries no
+// `tags` at all, otherwise one entry per tag in `tags` order. The per-tag values
+// come from `tagProvenanceFor` (src/data/asset-repo.ts), which already answers
+// `{ addedBy: null, addedAt: null }` for a tag with no stored entry — that is
+// what makes a legacy asset read cleanly with no data migration.
+function tagInfoFor(asset: Pick<Asset, 'tags' | 'tagProvenance'>): TagInfoEntry[] | undefined {
+  if (asset.tags === undefined) {
+    return undefined;
+  }
+  const provenance = tagProvenanceFor(asset);
+  return asset.tags.map((tag) => ({
+    tag,
+    addedBy: provenance[tag].addedBy,
+    addedAt: provenance[tag].addedAt
+  }));
+}
+
+// Documented request headers for the tag-attaching endpoint (issue #1362), so
+// the forwarded-identity header a trusted back-end-for-frontend sends is part of
+// the PUBLISHED contract (it reaches the generated spec as a `header` parameter
+// via `schema.headers` -> @fastify/swagger `resolveCommonParams`, not by hand
+// editing openapi.json).
+//
+// CONTRACT: `USER_ID_HEADER` = 'x-user-id' and the trust rule in
+// `getActingPrincipal` / `registerPrincipal` (src/auth/principal.ts). The key is
+// the LOWERCASE header name because that is how Node and Fastify present
+// `request.headers`, and HTTP header names are case-insensitive — a caller may
+// send `X-User-Id`.
+//
+// `.passthrough()` is LOAD-BEARING, not stylistic: Fastify assigns the
+// validator's output back over the request part it validated
+// (`if (ret && ret.value) request[paramName] = ret.value`,
+// node_modules/fastify/lib/validation.js), and the zod validator compiler
+// returns `{ value: result.data }` (fastify-type-provider-zod). A default
+// stripping `z.object` would therefore replace `request.headers` with ONLY the
+// declared key, and the handler (plus the auth preHandler that runs after
+// validation) would no longer see `authorization`, `x-jwt`, `x-user-name` or
+// `x-stack-name`. Passthrough keeps every header verbatim.
+//
+// Every member is OPTIONAL and unconstrained beyond "a string", deliberately:
+// `getActingPrincipal` documents that an invalid identity header is IGNORED and
+// never a 400, and validating it here would turn that into a rejected tag write.
+const tagWriteHeadersSchema = z
+  .object({
+    [USER_ID_HEADER]: z
+      .string()
+      .optional()
+      .describe(
+        'End-user identity a TRUSTED fronting service (e.g. a ' +
+          'back-end-for-frontend) asserts on behalf of the person acting, ' +
+          'recorded as `tagInfo[].addedBy` for every tag this request attaches. ' +
+          'Honoured only when the deployment declares its fronting layer trusted ' +
+          '(`OVC_TRUST_ROLE_HEADER=true`); a direct caller\'s value is stripped at the ' +
+          'trust boundary and the authenticated deployment principal is recorded ' +
+          'instead. An absent, or invalid, value is ignored rather than ' +
+          'rejected — it never fails the tag write. Example: `u-42`.'
+      )
+  })
+  .passthrough();
 
 // Creator recorded on an asset at creation time (issue #1369).
 //
@@ -1506,12 +1635,20 @@ const tracksSchema = z.object({
 // (which includes archived members by design), and the mutation bodies that
 // echo the stored asset — so the rule is uniform rather than per-route.
 //
+// Since issue #1362 that helper is reached through `assetRead` (below), which
+// composes it with the per-tag `tagInfo` projection: route handlers call the one
+// composed seam and get both derived members, and `retention` keeps exactly the
+// presence rule described above.
+//
 // Exactly TWO responses typed with `assetSchema` do NOT route through the
 // helper, both because they can never carry an archived asset:
 //   - creation responses (`201`): a newly created asset is never `archived`;
 //   - `GET /assets/by-tams-address`: it resolves `ready` assets only.
-// Any NEW route that serializes a stored asset belongs in the first list, not
-// this one, unless it is provably archived-free.
+// Both now call `assetRead` for the sake of `tagInfo` (a created or
+// TAMS-resolved asset CAN carry tags), where the retention half is a documented
+// no-op rather than a behaviour change. Any NEW route that serializes a stored
+// asset belongs in the first list, not this one, unless it is provably
+// archived-free.
 //
 // The rule extends BEYOND this router: `GET /api/v1/search/`
 // (src/routes/search.ts) serves archived assets through `?status=archived` and
@@ -1668,6 +1805,12 @@ const assetSchema = z.object({
   subtitleTracks: z.array(subtitleTrackOutSchema).optional(),
   // First-class tags (issue #11). Absent until the first tag is set.
   tags: z.array(z.string()).optional(),
+  // Per-tag provenance (issue #1362), published NEXT TO the unchanged `tags`
+  // above rather than inside it, so no existing client that reads `tags` as a
+  // `string[]` is affected. Derived at read time by `tagInfoFor` from the stored
+  // `tagProvenance` map — see tagInfoSchema. Optional for the same reason `tags`
+  // is: it is absent exactly when `tags` is.
+  tagInfo: tagInfoSchema.optional(),
   // Per-asset retention window (issue #1034). Derived, read-only, and present
   // ONLY while `status === "archived"` — see retentionWindowSchema above. It is
   // not persisted on the asset document and is never accepted from a client.
@@ -2771,6 +2914,26 @@ export const assetsRouter: FastifyPluginAsync<AssetsRouterOptions> = async (fast
   function withRetentionWindow(asset: Asset): Asset & { retention?: AssetRetentionWindow } {
     const retention = assetRetentionWindow(asset, retentionMsNow());
     return retention ? { ...asset, retention } : asset;
+  }
+
+  // THE seam every `assetSchema` response goes through (issue #1362). It
+  // composes the two derived, read-only projections — the archived-asset
+  // `retention` window (issue #1034, above) and per-tag `tagInfo` — so a stored
+  // asset is serialized the same way from every route instead of each handler
+  // remembering which projections exist. Nothing is persisted and the stored
+  // asset is never mutated: both members are computed from the asset itself.
+  //
+  // Unlike `withRetentionWindow` alone, this is applied to the creation (201)
+  // responses too: a create may carry `tags` (POST / with `tags`, clip, export),
+  // so those bodies need `tagInfo` for the same reason the reads do. The
+  // retention half stays a no-op there — a newly created asset is never
+  // `archived` — so adding them changes nothing about `retention`.
+  function assetRead(
+    asset: Asset
+  ): Asset & { retention?: AssetRetentionWindow; tagInfo?: TagInfoEntry[] } {
+    const withRetention = withRetentionWindow(asset);
+    const tagInfo = tagInfoFor(asset);
+    return tagInfo ? { ...withRetention, tagInfo } : withRetention;
   }
 
   // Best-effort operational log sink (issue #995). Undefined => pipeline steps
@@ -4390,7 +4553,7 @@ export const assetsRouter: FastifyPluginAsync<AssetsRouterOptions> = async (fast
       const asset = await repo.create({
         ...request.body,
         ...(request.body.tags !== undefined
-          ? { tagsAddedBy: tagActorFrom(request.principal) }
+          ? { tagsAddedBy: tagActorFrom(request) }
           : {}),
         createdBy: createdByFrom(request)
       });
@@ -4406,7 +4569,10 @@ export const assetsRouter: FastifyPluginAsync<AssetsRouterOptions> = async (fast
         },
         request.log
       );
-      return reply.code(201).send(asset);
+      // `tagInfo` for creation-time tags (issue #1362): a create that carried
+      // `tags` has just stamped provenance for every one of them, so the 201
+      // body publishes it from the same seam the reads use.
+      return reply.code(201).send(assetRead(asset));
     }
   );
 
@@ -4495,7 +4661,7 @@ export const assetsRouter: FastifyPluginAsync<AssetsRouterOptions> = async (fast
           name: title ?? name ?? extFallbackName,
           description,
           tags,
-          ...(tags !== undefined ? { tagsAddedBy: tagActorFrom(request.principal) } : {}),
+          ...(tags !== undefined ? { tagsAddedBy: tagActorFrom(request) } : {}),
           createdBy: createdByFrom(request)
         });
         // Audit: asset created (issue #999, instrumentation convention of #564).
@@ -4607,7 +4773,7 @@ export const assetsRouter: FastifyPluginAsync<AssetsRouterOptions> = async (fast
         name: title ?? name ?? fallbackName,
         description,
         tags,
-        ...(tags !== undefined ? { tagsAddedBy: tagActorFrom(request.principal) } : {}),
+        ...(tags !== undefined ? { tagsAddedBy: tagActorFrom(request) } : {}),
         createdBy: createdByFrom(request)
       });
       // Audit: asset created (issue #999). Identical shape + placement to the
@@ -4780,7 +4946,7 @@ export const assetsRouter: FastifyPluginAsync<AssetsRouterOptions> = async (fast
       // Same derived `retention` member as GET /:id (issue #1034), so a client
       // listing `?status=archived` reads the window from the same contract
       // instead of re-deriving it per row. Non-archived items are untouched.
-      return { ...page, items: page.items.map(withRetentionWindow) };
+      return { ...page, items: page.items.map(assetRead) };
     }
   );
 
@@ -4835,7 +5001,7 @@ export const assetsRouter: FastifyPluginAsync<AssetsRouterOptions> = async (fast
       // (issue #1034): this alias has no status filter, so archived assets DO
       // come back through it, and the response schema is the same `assetSchema`
       // that advertises `retention` for them.
-      return { items: items.map(withRetentionWindow) };
+      return { items: items.map(assetRead) };
     }
   );
 
@@ -4954,7 +5120,12 @@ export const assetsRouter: FastifyPluginAsync<AssetsRouterOptions> = async (fast
         return reply.code(err.status as 400 | 404 | 409).send({ error: 'not_found' });
       }
       // Forward-compat paginated envelope even though v1 is single-match.
-      return reply.code(200).send({ items: [resolved], limit: MAX_LIMIT, offset: 0, total: 1 });
+      // Through the composed read seam (issue #1362) so a TAMS-resolved asset
+      // carries `tagInfo` like every other asset body; `retention` stays the
+      // documented no-op here (this route resolves `ready` assets only).
+      return reply
+        .code(200)
+        .send({ items: [assetRead(resolved)], limit: MAX_LIMIT, offset: 0, total: 1 });
     }
   );
 
@@ -5004,7 +5175,7 @@ export const assetsRouter: FastifyPluginAsync<AssetsRouterOptions> = async (fast
       if (!asset) {
         return reply.code(404).send({ error: 'not_found' });
       }
-      return reply.code(200).send(withRetentionWindow(asset));
+      return reply.code(200).send(assetRead(asset));
     }
   );
 
@@ -5063,7 +5234,7 @@ export const assetsRouter: FastifyPluginAsync<AssetsRouterOptions> = async (fast
       if (!updated) {
         return reply.code(404).send({ error: 'not_found' });
       }
-      return reply.code(200).send(withRetentionWindow(updated));
+      return reply.code(200).send(assetRead(updated));
     }
   );
 
@@ -5295,7 +5466,7 @@ export const assetsRouter: FastifyPluginAsync<AssetsRouterOptions> = async (fast
         // database, so the route cannot tell the two apart and must not try.
         return reply.code(404).send({ error: 'not_found' });
       }
-      return reply.code(200).send(withRetentionWindow(asset));
+      return reply.code(200).send(assetRead(asset));
     }
   );
 
@@ -5341,7 +5512,7 @@ export const assetsRouter: FastifyPluginAsync<AssetsRouterOptions> = async (fast
           // `retention` (issue #1034) is attached here, not persisted: an
           // archived asset reports its earliest-possible purge time derived from
           // the live retention policy; any other asset is unchanged.
-          return reply.code(200).send(withRetentionWindow(state.asset));
+          return reply.code(200).send(assetRead(state.asset));
         }
         return reply.code(404).send({ error: 'not_found' });
       }
@@ -5349,7 +5520,7 @@ export const assetsRouter: FastifyPluginAsync<AssetsRouterOptions> = async (fast
       if (!asset) {
         return reply.code(404).send({ error: 'not_found' });
       }
-      return reply.code(200).send(withRetentionWindow(asset));
+      return reply.code(200).send(assetRead(asset));
     }
   );
 
@@ -5422,7 +5593,7 @@ export const assetsRouter: FastifyPluginAsync<AssetsRouterOptions> = async (fast
         // The chain deliberately includes `archived` members (lineage history),
         // so each one carries the same derived `retention` window GET /:id
         // reports (issue #1034); live members carry none.
-        versions: versions.map(withRetentionWindow)
+        versions: versions.map(assetRead)
       });
     }
   );
@@ -7363,7 +7534,8 @@ export const assetsRouter: FastifyPluginAsync<AssetsRouterOptions> = async (fast
             ...opts.rewrapDeps
           }
         );
-        return reply.code(201).send(child);
+        // Same composed read seam as every other asset body (issue #1362).
+        return reply.code(201).send(assetRead(child));
       } catch (err) {
         // Same split as the clip route (issue #786, applied to export in #944):
         // the ffmpeg log is what makes an export failure diagnosable, but it is
@@ -7699,7 +7871,8 @@ export const assetsRouter: FastifyPluginAsync<AssetsRouterOptions> = async (fast
             ...opts.clipDeps
           }
         );
-        return reply.code(201).send(child);
+        // Same composed read seam as every other asset body (issue #1362).
+        return reply.code(201).send(assetRead(child));
       } catch (err) {
         // The ffmpeg log is what makes a clip failure diagnosable (issue #786),
         // but it is output from a service we do not control and can carry
@@ -7947,7 +8120,7 @@ export const assetsRouter: FastifyPluginAsync<AssetsRouterOptions> = async (fast
         },
         request.log
       );
-      return reply.code(200).send(withRetentionWindow(updated));
+      return reply.code(200).send(assetRead(updated));
     }
   );
 
@@ -8145,9 +8318,18 @@ export const assetsRouter: FastifyPluginAsync<AssetsRouterOptions> = async (fast
   app.post(
     '/:id/tags',
     {
-      
+
       schema: {
+        description:
+          'Attach one or more tags to the asset. Existing tags are kept and the ' +
+          'resulting list is deduplicated (first-seen order), so the call is ' +
+          'idempotent. Every tag that is NEW on the asset records who attached it ' +
+          'and when; a tag that is already present keeps the provenance it has. ' +
+          'The actor is the end-user id forwarded in `X-User-Id` by a trusted ' +
+          'fronting service, or otherwise the authenticated deployment principal. ' +
+          'Read the result back as `tagInfo` on any asset read.',
         params: z.object({ id: z.string() }),
+        headers: tagWriteHeadersSchema,
         body: z.object({ tags: z.array(tagSchema).min(1).max(128) }),
         response: { 200: assetSchema, 404: errorSchema }
       }
@@ -8158,17 +8340,19 @@ export const assetsRouter: FastifyPluginAsync<AssetsRouterOptions> = async (fast
         return reply.code(404).send({ error: 'not_found' });
       }
       const merged = normalizeTags([...(asset.tags ?? []), ...request.body.tags]);
-      // Per-tag provenance (issue #1360): tags that are new on this asset record
-      // the acting principal and the write time; a tag that is already present
-      // keeps the provenance it has, so a repeat POST stays idempotent.
+      // Per-tag provenance (issue #1360, acting principal since #1362): tags that
+      // are new on this asset record the acting principal — the forwarded
+      // `X-User-Id` end user when a trusted service caller asserted one, else the
+      // authenticated principal — and the write time; a tag that is already
+      // present keeps the provenance it has, so a repeat POST stays idempotent.
       const updated = await repo.update(request.params.id, {
         tags: merged,
-        tagsAddedBy: tagActorFrom(request.principal)
+        tagsAddedBy: tagActorFrom(request)
       });
       if (!updated) {
         return reply.code(404).send({ error: 'not_found' });
       }
-      return reply.code(200).send(withRetentionWindow(updated));
+      return reply.code(200).send(assetRead(updated));
     }
   );
 
@@ -8200,7 +8384,7 @@ export const assetsRouter: FastifyPluginAsync<AssetsRouterOptions> = async (fast
       if (!updated) {
         return reply.code(404).send({ error: 'not_found' });
       }
-      return reply.code(200).send(withRetentionWindow(updated));
+      return reply.code(200).send(assetRead(updated));
     }
   );
 
@@ -8262,7 +8446,7 @@ export const assetsRouter: FastifyPluginAsync<AssetsRouterOptions> = async (fast
       if (!updated) {
         return reply.code(404).send({ error: 'not_found' });
       }
-      return reply.code(200).send(withRetentionWindow(updated));
+      return reply.code(200).send(assetRead(updated));
     }
   );
 
@@ -8294,7 +8478,7 @@ export const assetsRouter: FastifyPluginAsync<AssetsRouterOptions> = async (fast
       const updated = await repo.update(
         request.params.id,
         request.body.tags !== undefined
-          ? { ...request.body, tagsAddedBy: tagActorFrom(request.principal) }
+          ? { ...request.body, tagsAddedBy: tagActorFrom(request) }
           : request.body
       );
       if (!updated) {
@@ -8320,7 +8504,7 @@ export const assetsRouter: FastifyPluginAsync<AssetsRouterOptions> = async (fast
           request.log
         );
       }
-      return reply.code(200).send(withRetentionWindow(updated));
+      return reply.code(200).send(assetRead(updated));
     }
   );
 
@@ -8714,7 +8898,7 @@ export const assetsRouter: FastifyPluginAsync<AssetsRouterOptions> = async (fast
       if (!updated) {
         return reply.code(404).send({ error: 'not_found' });
       }
-      return reply.code(200).send(withRetentionWindow(updated));
+      return reply.code(200).send(assetRead(updated));
     }
   );
 
@@ -8736,7 +8920,7 @@ export const assetsRouter: FastifyPluginAsync<AssetsRouterOptions> = async (fast
       if (!updated) {
         return reply.code(404).send({ error: 'not_found' });
       }
-      return reply.code(200).send(withRetentionWindow(updated));
+      return reply.code(200).send(assetRead(updated));
     }
   );
 
@@ -8807,7 +8991,7 @@ export const assetsRouter: FastifyPluginAsync<AssetsRouterOptions> = async (fast
         },
         request.log
       );
-      return reply.code(200).send(withRetentionWindow(restored));
+      return reply.code(200).send(assetRead(restored));
     }
   );
 };
