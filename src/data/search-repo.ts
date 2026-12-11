@@ -6,7 +6,12 @@
 // using Mango queries (see couch-search-repo.ts). Both apply the workspace
 // partition so a query can only ever reach the caller's own assets.
 
-import type { Asset, AssetStatus } from './asset-repo.js';
+// Creator read accessor (issue #1369) — the SAME helper the asset read contract
+// uses, imported rather than reading `asset.createdBy` by hand so the filter and
+// the published `createdBy` member agree about what an asset's creator IS
+// (including folding the in-memory `undefined` onto `null`).
+// CONTRACT: `createdByFor(asset): CreatedBy | null`, src/data/asset-repo.ts.
+import { createdByFor, type Asset, type AssetStatus } from './asset-repo.js';
 import type { Collection } from './collection-repo.js';
 import { withinCreatedRange } from './created-range.js';
 import { isAcceptedUploadContentType, normaliseContentType } from './media-types.js';
@@ -61,6 +66,24 @@ export interface SearchQuery {
   // (couch-asset-repo.ts buildSelector). Asset-only: collections have no
   // lifecycle state, so setting it excludes every collection hit.
   status?: AssetStatus;
+  // Creator filter (issue #1371). A SET of principal ids; an asset matches when
+  // its recorded creator id equals ANY of them (OR within the parameter), while
+  // the filter as a whole is still ANDed with every other filter here — the same
+  // shape `tags` has, with OR instead of AND between the values because an id
+  // identifies one principal and an asset has exactly one creator, so requiring
+  // all of them could only ever match nothing.
+  //
+  // An asset whose creator is `null` (pre-#1369, no resolvable principal, or a
+  // creation path that records none — see `Asset.createdBy`, asset-repo.ts) NEVER
+  // matches: "created by nobody we recorded" is not an answer to "created by
+  // u-1". Asset-only, like `status` and `mediaId`: a collection carries no
+  // creator, so asking for one excludes every collection hit.
+  //
+  // Matching is EXACT and case-sensitive on `CreatedBy.id` (asset-repo.ts), for
+  // the same reason `mediaId` is exact: a near-miss identifier must not answer
+  // with another user's assets. The display `name` is never matched — it is
+  // decoration, never an identity (asset-repo.ts `CreatedBy`).
+  createdBy?: string[];
   // Inclusive created-at range (issue #833), already normalised to canonical UTC
   // instants by the route (created-range.ts). Applies to assets AND collections
   // (both carry a `createdAt`), and — like every other filter here — is applied
@@ -266,12 +289,18 @@ export function matchesCollectionQuery(collection: Collection, query: SearchQuer
   // `mediaId` joins the asset-only filters (issue #1368): a Media ID identifies
   // an ASSET (ADR-028), collections are never minted one, so a query that asks
   // for one is not asking for collections.
+  // `createdBy` joins them too (issue #1371): the immutable creator is recorded
+  // on the ASSET document (`administrative.createdBy`, asset-document.ts) and a
+  // collection has no creator field at all (collection-repo.ts `Collection`), so
+  // a query that filters on one is not asking for collections — the same
+  // reasoning, and the same consequence, as `status`.
   if (
     query.mimeType ||
     query.tamsFlowId ||
     query.tamsTimerange ||
     query.status ||
-    query.mediaId
+    query.mediaId ||
+    (query.createdBy && query.createdBy.length > 0)
   ) {
     return false;
   }
@@ -490,6 +519,22 @@ export function mediaIdSearchTerm(q: string | undefined): string | undefined {
   return q === undefined ? undefined : normaliseMediaId(q);
 }
 
+// Match one asset against the creator filter (issue #1371).
+//
+// OR over the requested ids: an asset matches when its recorded creator id
+// equals any one of them, so `?createdBy=u-1&createdBy=u-2` is "either user".
+// An asset with NO recorded creator (`createdBy` null/undefined) never matches,
+// which is why the read accessor is used rather than a raw field read: it folds
+// both absent representations onto the same `null`.
+// CONTRACT: `createdByFor` / `CreatedBy.id` (src/data/asset-repo.ts).
+export function matchesCreatedBy(asset: Asset, ids: readonly string[]): boolean {
+  const creator = createdByFor(asset);
+  if (creator === null) {
+    return false;
+  }
+  return ids.includes(creator.id);
+}
+
 // Exact Media ID equality against the asset, on canonical form (issue #1368).
 // Normalises the query side so a lower- or mixed-case value matches the stored
 // upper-case one; an asset with no `mediaId` (created before #1366, or not yet
@@ -527,6 +572,13 @@ export function matchesQuery(asset: Asset, query: SearchQuery): boolean {
   // Media ID exact-equality filter (ADR-028 D9, issue #1368), in the exact-filter
   // tier beside `status` and independent of `q`.
   if (query.mediaId && !matchesMediaId(asset, query.mediaId)) {
+    return false;
+  }
+  // Creator filter (issue #1371), in the exact-filter tier beside `status` and
+  // `mediaId` and likewise independent of `q`. An empty array is treated as "no
+  // filter" (the route never produces one — it normalises an all-blank value to
+  // undefined — so this only guards a direct repository caller).
+  if (query.createdBy && query.createdBy.length > 0 && !matchesCreatedBy(asset, query.createdBy)) {
     return false;
   }
   if (!withinCreatedRange(asset.createdAt, query)) {

@@ -221,6 +221,24 @@ function buildSelector(query: SearchQuery): Record<string, unknown> {
       selector['mediaId'] = { $eq: canonical };
     }
   }
+  // Creator filter (issue #1371) IS pushed down, for the same reason `state` and
+  // `administrative.createdAt` are: it addresses a field that genuinely exists on
+  // the stored document — `administrative.createdBy.id` (`CreatedBySchema` under
+  // `AssetDocumentSchema.administrative.createdBy`, asset-document.ts) — so it
+  // does not repeat the #345 mistake of selecting on a top-level mirror that was
+  // never written. `$in` expresses the OR over the requested ids in ONE selector;
+  // it is exact and case-sensitive, matching the `mediaId`/timerange `$eq`
+  // push-downs, because an identifier lookup must not answer with a near miss.
+  //
+  // It also gives the null-creator rule for free: CouchDB's condition operators
+  // require the field to EXIST in the document, so an asset with no recorded
+  // creator (no `administrative.createdBy` block at all — every pre-#1369
+  // document, and every asset created on a path that records none) is not
+  // selected. The in-process `matchesQuery` pass re-checks the same rule via
+  // `matchesCreatedBy`, so the CouchDB and in-memory backends agree.
+  if (query.createdBy && query.createdBy.length > 0) {
+    selector['administrative.createdBy.id'] = { $in: [...query.createdBy] };
+  }
   if (query.createdFrom !== undefined || query.createdTo !== undefined) {
     const range: Record<string, string> = {};
     if (query.createdFrom !== undefined) {
