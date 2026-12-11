@@ -2094,6 +2094,26 @@
             }
           }
         },
+        "parameters": [
+          {
+            "schema": {
+              "type": "string"
+            },
+            "in": "header",
+            "name": "x-user-id",
+            "required": false,
+            "description": "End-user identity a TRUSTED fronting service (e.g. a back-end-for-frontend) asserts on behalf of the person acting, recorded as the immutable `createdBy.id` of the asset this request creates. Honoured only when the deployment declares its fronting layer trusted (`OVC_TRUST_ROLE_HEADER=true`); a direct caller's value is stripped at the trust boundary and the authenticated deployment principal is recorded instead, so this header cannot be used to attribute an asset to someone else. An absent, or invalid, value is ignored rather than rejected \u2014 it never fails the create, it only leaves `createdBy` reading `null`. Example: `u-42`."
+          },
+          {
+            "schema": {
+              "type": "string"
+            },
+            "in": "header",
+            "name": "x-user-name",
+            "required": false,
+            "description": "OPTIONAL display name for the `X-User-Id` above, recorded as `createdBy.name` on the created asset. Decoration only: it is never an identity, never compared, never used for authorisation, and never matched by the `?createdBy=` search filter \u2014 `createdBy.id` alone answers who created an asset. Honoured ONLY alongside a valid, trusted `X-User-Id`; on its own, or from an untrusted caller, it is dropped. An absent, over-long (>256 characters) or control-character value is ignored rather than rejected, and the `name` key is then simply absent from `createdBy`. Spaces and commas are allowed \u2014 real names contain them. Example: `Alice Example`."
+          }
+        ],
         "responses": {
           "201": {
             "description": "Default Response",
@@ -3407,6 +3427,26 @@
             }
           }
         },
+        "parameters": [
+          {
+            "schema": {
+              "type": "string"
+            },
+            "in": "header",
+            "name": "x-user-id",
+            "required": false,
+            "description": "End-user identity a TRUSTED fronting service (e.g. a back-end-for-frontend) asserts on behalf of the person acting, recorded as the immutable `createdBy.id` of the asset this request creates. Honoured only when the deployment declares its fronting layer trusted (`OVC_TRUST_ROLE_HEADER=true`); a direct caller's value is stripped at the trust boundary and the authenticated deployment principal is recorded instead, so this header cannot be used to attribute an asset to someone else. An absent, or invalid, value is ignored rather than rejected \u2014 it never fails the create, it only leaves `createdBy` reading `null`. Example: `u-42`."
+          },
+          {
+            "schema": {
+              "type": "string"
+            },
+            "in": "header",
+            "name": "x-user-name",
+            "required": false,
+            "description": "OPTIONAL display name for the `X-User-Id` above, recorded as `createdBy.name` on the created asset. Decoration only: it is never an identity, never compared, never used for authorisation, and never matched by the `?createdBy=` search filter \u2014 `createdBy.id` alone answers who created an asset. Honoured ONLY alongside a valid, trusted `X-User-Id`; on its own, or from an untrusted caller, it is dropped. An absent, over-long (>256 characters) or control-character value is ignored rather than rejected, and the `name` key is then simply absent from `createdBy`. Spaces and commas are allowed \u2014 real names contain them. Example: `Alice Example`."
+          }
+        ],
         "responses": {
           "202": {
             "description": "Default Response",
@@ -7571,6 +7611,8 @@
         }
       },
       "patch": {
+        "summary": "Update an asset",
+        "description": "Partially update an asset. At least one updatable field is required; `metadata` is SHALLOW-MERGED into the existing metadata (use `PUT /api/v1/assets/{id}/metadata` to replace it wholesale) and `tags` REPLACES the tag list wholesale. CREATOR (`createdBy`, issue #1369): immutable and NOT updatable here. It is not a member of this request body, so a `createdBy` sent anyway is IGNORED \u2014 silently stripped, never a 4xx \u2014 and the asset keeps the creator recorded when it was created: the response carries the unchanged value, and a caller cannot reassign authorship or become the creator by patching. The same holds for the other system-owned fields absent from this body (`mediaId`, `createdAt`). `createdBy` is therefore always the CREATOR and never the last writer, which is what makes `GET /api/v1/search/?createdBy=` a stable answer to \"what did this person create?\".",
         "requestBody": {
           "required": true,
           "content": {
@@ -24791,7 +24833,7 @@
         "tags": [
           "search"
         ],
-        "description": "The single canonical search endpoint. Combines an exact-filter tier (`tags`, `mimeType`, `metadata.<key>`, `tamsFlowId`, `tamsTimerange`) with a free-text tier (`q`, matched case-insensitively over name and description). All filters are ANDed; omit them all to list every asset and collection in the workspace. Both assets AND collections are searched (issue #561): a collection matches on its `name`/`description`/`tags` and its open `custom` bag (via `metadata.<key>`). Asset-only filters (`mimeType`, `tamsFlowId`, `tamsTimerange`) never match a collection. Asset hits and collection hits are returned in separate arrays and each carries a `type` discriminator (`'asset'` | `'collection'`) so they are unambiguously distinguishable. `mimeType` filters on the extracted container format and accepts either a container token (`mp4`) or a common media MIME type (`video/mp4`), which is resolved onto the container family it names (issue #822). Results are paginated via `page`/`pageSize` and returned as `{ assets, collections, total, collectionTotal, page }`. The exact-filter tier also carries `status` (exact lifecycle match, asset-only) and an inclusive created-at range `from`/`to` (issue #833); both are applied to the whole matched set before pagination, so they narrow `total` and every page rather than the page in hand. Results are ALWAYS CURRENT and there is no reindex step (issue #929): this endpoint reads the stored assets and collections per request rather than consulting a separately maintained index, so an edit made through `PATCH /api/v1/assets/{id}` or `PATCH /api/v1/collections/{id}` \u2014 a rename included \u2014 is reflected by the next search with nothing called in between. An asset hit that is `archived` additionally carries the derived read-only `retention` window (issue #1034) \u2014 `archivedAt`/`purgeAfter`/`retentionMs`, identical in shape and meaning to the member on `GET /api/v1/assets/{id}` \u2014 so `?status=archived` answers \"when may this be purged?\" without a second call. The member is absent on every non-archived hit. MEDIA ID (ADR-028, issue #1368): an asset is findable by its human-quotable Media ID two ways \u2014 `?mediaId=` (an exact-equality filter in the exact-filter tier, asset-only) and `?q=` when the free-text term IS a complete Media ID, which matches that asset by exact equality in addition to the usual name/description substring match. Both accept the identifier in ANY case and with the hyphen omitted, and both are exact: a partial Media ID matches nothing, because an identifier lookup must not answer with a near-miss asset. Matching is scoped to the caller's workspace, so a Media ID minted in another workspace never appears in these results. An asset created before Media IDs existed carries none until the backfill runs and cannot be found this way. SORTING (issue #1356): `sort` (`title` | `createdAt` | `updatedAt` | `duration`) with `order` (`asc` | `desc`) orders the ASSET hits server-side over the whole matched set before pagination, so `?sort=title&order=asc&page=2` returns exactly the titles that follow page 1 and no asset appears on two pages (ties break on the asset id). `title` compares case-insensitively; an asset with no extracted duration sorts last in both directions. Omitting `sort` leaves the existing order untouched, and collection hits keep their own placement either way.",
+        "description": "The single canonical search endpoint. Combines an exact-filter tier (`tags`, `mimeType`, `metadata.<key>`, `tamsFlowId`, `tamsTimerange`) with a free-text tier (`q`, matched case-insensitively over name and description). All filters are ANDed; omit them all to list every asset and collection in the workspace. Both assets AND collections are searched (issue #561): a collection matches on its `name`/`description`/`tags` and its open `custom` bag (via `metadata.<key>`). Asset-only filters (`mimeType`, `tamsFlowId`, `tamsTimerange`) never match a collection. Asset hits and collection hits are returned in separate arrays and each carries a `type` discriminator (`'asset'` | `'collection'`) so they are unambiguously distinguishable. `mimeType` filters on the extracted container format and accepts either a container token (`mp4`) or a common media MIME type (`video/mp4`), which is resolved onto the container family it names (issue #822). Results are paginated via `page`/`pageSize` and returned as `{ assets, collections, total, collectionTotal, page }`. The exact-filter tier also carries `status` (exact lifecycle match, asset-only) and an inclusive created-at range `from`/`to` (issue #833); both are applied to the whole matched set before pagination, so they narrow `total` and every page rather than the page in hand. Results are ALWAYS CURRENT and there is no reindex step (issue #929): this endpoint reads the stored assets and collections per request rather than consulting a separately maintained index, so an edit made through `PATCH /api/v1/assets/{id}` or `PATCH /api/v1/collections/{id}` \u2014 a rename included \u2014 is reflected by the next search with nothing called in between. An asset hit that is `archived` additionally carries the derived read-only `retention` window (issue #1034) \u2014 `archivedAt`/`purgeAfter`/`retentionMs`, identical in shape and meaning to the member on `GET /api/v1/assets/{id}` \u2014 so `?status=archived` answers \"when may this be purged?\" without a second call. The member is absent on every non-archived hit. MEDIA ID (ADR-028, issue #1368): an asset is findable by its human-quotable Media ID two ways \u2014 `?mediaId=` (an exact-equality filter in the exact-filter tier, asset-only) and `?q=` when the free-text term IS a complete Media ID, which matches that asset by exact equality in addition to the usual name/description substring match. Both accept the identifier in ANY case and with the hyphen omitted, and both are exact: a partial Media ID matches nothing, because an identifier lookup must not answer with a near-miss asset. Matching is scoped to the caller's workspace, so a Media ID minted in another workspace never appears in these results. An asset created before Media IDs existed carries none until the backfill runs and cannot be found this way. CREATOR (issue #1371): `createdBy` filters the asset hits by the immutable creator recorded on each asset. It is REPEATABLE and repeated values combine as OR \u2014 `?createdBy=u-1` returns only that principal's assets, `?createdBy=u-1&createdBy=u-2` the assets of either \u2014 while still being ANDed with every other filter. Matching is exact and case-sensitive on `createdBy.id`; an asset whose `createdBy` is `null` never matches, and there is no filter for \"no recorded creator\". Asset-only, like `status`: a collection has no creator, so supplying it excludes all collection hits. SORTING (issue #1356): `sort` (`title` | `createdAt` | `updatedAt` | `duration`) with `order` (`asc` | `desc`) orders the ASSET hits server-side over the whole matched set before pagination, so `?sort=title&order=asc&page=2` returns exactly the titles that follow page 1 and no asset appears on two pages (ties break on the asset id). `title` compares case-insensitively; an asset with no extracted duration sorts last in both directions. Omitting `sort` leaves the existing order untouched, and collection hits keep their own placement either way.",
         "parameters": [
           {
             "schema": {
@@ -24859,6 +24901,28 @@
             "name": "status",
             "required": false,
             "description": "Exact-match lifecycle status filter, identical in accepted values and match semantics to `GET /api/v1/assets/?status=`. Applied independently of `q`, so the same status answers the same asset set with or without a free-text term. Asset-only: supplying it excludes all collection hits, since a collection has no lifecycle status."
+          },
+          {
+            "schema": {
+              "anyOf": [
+                {
+                  "type": "string",
+                  "maxLength": 256
+                },
+                {
+                  "type": "array",
+                  "items": {
+                    "type": "string",
+                    "maxLength": 256
+                  },
+                  "maxItems": 50
+                }
+              ]
+            },
+            "in": "query",
+            "name": "createdBy",
+            "required": false,
+            "description": "Filter the asset hits by WHO created them: exact, case-sensitive equality against `createdBy.id` on the hit (the immutable creator recorded at creation time). REPEATABLE, and repeated values combine as OR: `?createdBy=u-1` returns only that principal's assets, `?createdBy=u-1&createdBy=u-2` returns the assets of either. The parameter is ANDed with every other filter, so combining it with `q`, `status` or a date range narrows within one creator. Values are NOT comma-separated \u2014 a principal id is an opaque string this API does not own, so a comma is part of the value; repeat the parameter instead. An asset whose `createdBy` is `null` NEVER matches: no creator was recorded for it, which is not an answer to \"created by this principal\" (that covers assets created before the field existed, assets created with no resolvable principal, and the creation paths that do not record a creator yet). There is no filter for \"no recorded creator\". Asset-only: supplying it excludes all collection hits, since a collection has no creator. Applied to the whole matched set before pagination, so it narrows `total` and every page. At most 50 values per request."
           },
           {
             "schema": {

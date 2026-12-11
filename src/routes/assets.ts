@@ -110,6 +110,7 @@ import { authGate } from '../auth/middleware.js';
 import {
   getActingPrincipal,
   USER_ID_HEADER,
+  USER_NAME_HEADER,
   type ActingPrincipalRequest
 } from '../auth/principal.js';
 import { DEPLOYMENT_CONTEXT } from '../auth/workspace.js';
@@ -667,6 +668,56 @@ const tagWriteHeadersSchema = z
           'trust boundary and the authenticated deployment principal is recorded ' +
           'instead. An absent, or invalid, value is ignored rather than ' +
           'rejected — it never fails the tag write. Example: `u-42`.'
+      )
+  })
+  .passthrough();
+
+// Documented request headers for the asset-CREATING endpoints (issue #1371), so
+// the identity a trusted back-end-for-frontend forwards — and therefore what
+// ends up in the immutable `createdBy` of the new asset — is part of the
+// PUBLISHED contract rather than lore. Like `tagWriteHeadersSchema` above it
+// reaches the generated spec as `header` parameters via `schema.headers` ->
+// @fastify/swagger `resolveCommonParams`; openapi.json is never hand-edited.
+//
+// CONTRACT: `USER_ID_HEADER` = 'x-user-id' and `USER_NAME_HEADER` =
+// 'x-user-name' with `USER_NAME_MAX_LENGTH` (src/auth/principal.ts), and the
+// trust rule in `getActingPrincipal` / `registerPrincipal` that decides whether
+// either is honoured. Lowercase keys, `.passthrough()`, and every member
+// optional-and-unconstrained for exactly the reasons set out on
+// `tagWriteHeadersSchema` — in particular that an invalid identity header is
+// documented as IGNORED, never a 400, so validating it here would turn a
+// documented no-op into a rejected create.
+const creatorHeadersSchema = z
+  .object({
+    [USER_ID_HEADER]: z
+      .string()
+      .optional()
+      .describe(
+        'End-user identity a TRUSTED fronting service (e.g. a ' +
+          'back-end-for-frontend) asserts on behalf of the person acting, ' +
+          'recorded as the immutable `createdBy.id` of the asset this request ' +
+          'creates. Honoured only when the deployment declares its fronting ' +
+          'layer trusted (`OVC_TRUST_ROLE_HEADER=true`); a direct caller\'s ' +
+          'value is stripped at the trust boundary and the authenticated ' +
+          'deployment principal is recorded instead, so this header cannot be ' +
+          'used to attribute an asset to someone else. An absent, or invalid, ' +
+          'value is ignored rather than rejected — it never fails the create, ' +
+          'it only leaves `createdBy` reading `null`. Example: `u-42`.'
+      ),
+    [USER_NAME_HEADER]: z
+      .string()
+      .optional()
+      .describe(
+        'OPTIONAL display name for the `X-User-Id` above, recorded as ' +
+          '`createdBy.name` on the created asset. Decoration only: it is never ' +
+          'an identity, never compared, never used for authorisation, and never ' +
+          'matched by the `?createdBy=` search filter — `createdBy.id` alone ' +
+          'answers who created an asset. Honoured ONLY alongside a valid, ' +
+          'trusted `X-User-Id`; on its own, or from an untrusted caller, it is ' +
+          'dropped. An absent, over-long (>256 characters) or control-character ' +
+          'value is ignored rather than rejected, and the `name` key is then ' +
+          'simply absent from `createdBy`. Spaces and commas are allowed — real ' +
+          'names contain them. Example: `Alice Example`.'
       )
   })
   .passthrough();
@@ -4535,7 +4586,15 @@ export const assetsRouter: FastifyPluginAsync<AssetsRouterOptions> = async (fast
 
   app.post(
     '/',
-    { schema: { body: createSchema, response: { 201: assetSchema } } },
+    {
+      schema: {
+        // Forwarded-identity headers (issue #1371): documented here because this
+        // is the path whose `createdBy` they determine.
+        headers: creatorHeadersSchema,
+        body: createSchema,
+        response: { 201: assetSchema }
+      }
+    },
     async (request, reply) => {
       // Per-tag provenance (issue #1360). Creation-time tags are NEW on the
       // asset by definition, so they record the acting principal and the write
@@ -4584,8 +4643,10 @@ export const assetsRouter: FastifyPluginAsync<AssetsRouterOptions> = async (fast
   app.post(
     '/ingest-url',
     {
-      
       schema: {
+        // Same forwarded-identity headers as POST / (issue #1371): ingest by URL
+        // is the other creation path that records a creator.
+        headers: creatorHeadersSchema,
         body: ingestUrlSchema,
         response: { 202: ingestAcceptedSchema, 400: errorSchema, 413: errorSchema, 501: errorSchema }
       }
@@ -8453,8 +8514,30 @@ export const assetsRouter: FastifyPluginAsync<AssetsRouterOptions> = async (fast
   app.patch(
     '/:id',
     {
-
       schema: {
+        summary: 'Update an asset',
+        // Published PATCH semantics for the immutable creator (issue #1371). The
+        // behaviour itself is unchanged (#1369): `updateSchema` has no
+        // `createdBy` member, `UpdateAssetInput` has nowhere for one to land,
+        // and both repository tiers re-assert the stored value on every patch
+        // (`next.createdBy = existing.createdBy`, src/data/asset-repo.ts). What
+        // was missing was saying so on the endpoint a caller actually reads
+        // before attempting it.
+        description:
+          'Partially update an asset. At least one updatable field is ' +
+          'required; `metadata` is SHALLOW-MERGED into the existing metadata ' +
+          '(use `PUT /api/v1/assets/{id}/metadata` to replace it wholesale) and ' +
+          '`tags` REPLACES the tag list wholesale. ' +
+          'CREATOR (`createdBy`, issue #1369): immutable and NOT updatable ' +
+          'here. It is not a member of this request body, so a `createdBy` sent ' +
+          'anyway is IGNORED — silently stripped, never a 4xx — and the asset ' +
+          'keeps the creator recorded when it was created: the response carries ' +
+          'the unchanged value, and a caller cannot reassign authorship or ' +
+          'become the creator by patching. The same holds for the other ' +
+          'system-owned fields absent from this body (`mediaId`, `createdAt`). ' +
+          '`createdBy` is therefore always the CREATOR and never the last ' +
+          'writer, which is what makes `GET /api/v1/search/?createdBy=` a ' +
+          'stable answer to "what did this person create?".',
         params: z.object({ id: z.string() }),
         body: updateSchema,
         response: { 200: assetSchema, 404: errorSchema, 422: errorSchema }

@@ -1,9 +1,14 @@
 // Workspace-scoped search router (issue #10).
 //
-// GET /api/v1/search?q=&tags=&mimeType=&tamsFlowId=&tamsTimerange=&sort=&order=&page=&pageSize=
+// GET /api/v1/search?q=&tags=&mimeType=&createdBy=&tamsFlowId=&tamsTimerange=&sort=&order=&page=&pageSize=
 // — full-text + metadata search over the caller's assets. Behind `authenticate`,
 // so each handler runs with a validated request.workspaceId and the search repo
 // scopes every query to that workspace. `tags` may be repeated or comma-separated.
+//
+// Creator filter (issue #1371): `createdBy` is repeatable and its values combine
+// as OR, matched by exact equality against the asset's immutable recorded
+// creator id. An asset with no recorded creator (`createdBy: null`) never
+// matches.
 //
 // TAMS address lookup (issue #168, epic #116): `tamsFlowId` (a flow UUID) and
 // `tamsTimerange` (ADR-008 TAI grammar) let a caller find an asset by its TAMS
@@ -51,6 +56,12 @@ import {
   type SearchRepository
 } from '../data/search-repo.js';
 import { authGate } from '../auth/middleware.js';
+// Bound of a forwarded principal identifier (issue #1361) — reused as the bound
+// of one `createdBy` filter value (issue #1371) so the filter accepts exactly
+// the identifiers that can actually have been recorded as a creator, instead of
+// declaring a second, divergent length limit.
+// CONTRACT: `USER_ID_MAX_LENGTH` = 256 (src/auth/principal.ts).
+import { USER_ID_MAX_LENGTH } from '../auth/principal.js';
 // Media ID normalisation (ADR-028 §3.4, issue #1368) — the SAME definition the
 // `/api/v1/assets/by-media-id/{mediaId}` resolver route and the shared matcher
 // use, so an identifier accepted by the lookup is accepted here on identical
@@ -235,6 +246,47 @@ const tagsSchema = z
     return flattened.length > 0 ? flattened : undefined;
   });
 
+// Maximum number of creator ids one request may ask for (issue #1371). A
+// generous bound for "the handful of people whose work I am looking at", and low
+// enough that a single request cannot push an unbounded `$in` list into the
+// database selector. Over the bound is a 400 from the schema, not a truncated
+// filter: silently dropping ids would answer with a narrower set than asked for.
+const MAX_CREATED_BY_FILTERS = 50;
+
+// `createdBy` accepts the parameter REPEATED (?createdBy=u-1&createdBy=u-2) and
+// combines the values as OR (issue #1371).
+//
+// Deliberately NOT comma-separated, unlike `tags` above: a tag is a controlled
+// editorial token, whereas these values are opaque principal identifiers whose
+// grammar this API does not own (`CreatedBy.id` is whatever the trusted fronting
+// layer forwarded as `X-User-Id`, src/auth/principal.ts). Splitting on `,` would
+// silently mangle any id containing one into two ids that match nothing, so a
+// comma is kept verbatim as part of the value.
+//
+// Values are trimmed (a padded query value is a caller formatting artefact, not
+// part of the identity) and de-duplicated preserving first-seen order; a value
+// that is empty after trimming is dropped, and an all-blank parameter normalises
+// to `undefined` — i.e. no filter at all, which is what `?createdBy=` means,
+// rather than a filter that matches nothing.
+const createdBySchema = z
+  .union([
+    z.string().max(USER_ID_MAX_LENGTH),
+    z.array(z.string().max(USER_ID_MAX_LENGTH)).max(MAX_CREATED_BY_FILTERS)
+  ])
+  .optional()
+  .transform((v) => {
+    if (v === undefined) return undefined;
+    const raw = Array.isArray(v) ? v : [v];
+    const out: string[] = [];
+    for (const value of raw) {
+      const id = value.trim();
+      if (id.length > 0 && !out.includes(id)) {
+        out.push(id);
+      }
+    }
+    return out.length > 0 ? out : undefined;
+  });
+
 const searchQuerySchema = z
   .object({
     q: z
@@ -315,6 +367,29 @@ const searchQuerySchema = z
           'with or without a free-text term. Asset-only: supplying it excludes ' +
           'all collection hits, since a collection has no lifecycle status.'
       ),
+    // Creator filter (issue #1371). Exact-equality on the asset's recorded
+    // creator id, repeatable with OR between the values — see createdBySchema
+    // above for why it is not comma-separated.
+    createdBy: createdBySchema.describe(
+      'Filter the asset hits by WHO created them: exact, case-sensitive ' +
+        'equality against `createdBy.id` on the hit (the immutable creator ' +
+        'recorded at creation time). REPEATABLE, and repeated values combine as ' +
+        'OR: `?createdBy=u-1` returns only that principal\'s assets, ' +
+        '`?createdBy=u-1&createdBy=u-2` returns the assets of either. The ' +
+        'parameter is ANDed with every other filter, so combining it with `q`, ' +
+        '`status` or a date range narrows within one creator. Values are NOT ' +
+        'comma-separated — a principal id is an opaque string this API does not ' +
+        'own, so a comma is part of the value; repeat the parameter instead. An ' +
+        'asset whose `createdBy` is `null` NEVER matches: no creator was ' +
+        'recorded for it, which is not an answer to "created by this ' +
+        'principal" (that covers assets created before the field existed, ' +
+        'assets created with no resolvable principal, and the creation paths ' +
+        'that do not record a creator yet). There is no filter for "no ' +
+        'recorded creator". Asset-only: supplying it excludes all collection ' +
+        'hits, since a collection has no creator. Applied to the whole matched ' +
+        'set before pagination, so it narrows `total` and every page. At most ' +
+        `${MAX_CREATED_BY_FILTERS} values per request.`
+    ),
     // Inclusive created-at range (issue #833). Shared grammar/semantics with
     // `GET /api/v1/assets/` (data/created-range.ts).
     from: CreatedFromSchema.optional(),
@@ -474,6 +549,15 @@ export const searchRouter: FastifyPluginAsync<SearchRouterOptions> = async (fast
           'minted in another workspace never appears in these results. An ' +
           'asset created before Media IDs existed carries none until the ' +
           'backfill runs and cannot be found this way. ' +
+          'CREATOR (issue #1371): `createdBy` filters the asset hits by the ' +
+          'immutable creator recorded on each asset. It is REPEATABLE and ' +
+          'repeated values combine as OR — `?createdBy=u-1` returns only that ' +
+          "principal's assets, `?createdBy=u-1&createdBy=u-2` the assets of " +
+          'either — while still being ANDed with every other filter. Matching ' +
+          'is exact and case-sensitive on `createdBy.id`; an asset whose ' +
+          '`createdBy` is `null` never matches, and there is no filter for "no ' +
+          'recorded creator". Asset-only, like `status`: a collection has no ' +
+          'creator, so supplying it excludes all collection hits. ' +
           'SORTING (issue #1356): `sort` (`title` | `createdAt` | `updatedAt` | ' +
           '`duration`) with `order` (`asc` | `desc`) orders the ASSET hits ' +
           'server-side over the whole matched set before pagination, so ' +
@@ -494,6 +578,7 @@ export const searchRouter: FastifyPluginAsync<SearchRouterOptions> = async (fast
         mimeType,
         mediaId,
         status,
+        createdBy,
         from,
         to,
         tamsFlowId,
@@ -556,6 +641,10 @@ export const searchRouter: FastifyPluginAsync<SearchRouterOptions> = async (fast
         mediaId: mediaIdFilter,
         metadata,
         status,
+        // Normalised creator ids, or undefined when the caller asked for none
+        // (issue #1371). The repository ORs them and excludes null-creator
+        // assets (matchesCreatedBy, data/search-repo.ts).
+        createdBy,
         ...created.range,
         tamsFlowId,
         tamsTimerange,
