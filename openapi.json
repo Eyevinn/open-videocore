@@ -19049,7 +19049,8 @@
                             "enum": [
                               "ingest-url",
                               "transcode",
-                              "package"
+                              "package",
+                              "strip"
                             ]
                           },
                           "status": {
@@ -19224,7 +19225,8 @@
                       "enum": [
                         "ingest-url",
                         "transcode",
-                        "package"
+                        "package",
+                        "strip"
                       ]
                     },
                     "status": {
@@ -19409,7 +19411,8 @@
                       "enum": [
                         "ingest-url",
                         "transcode",
-                        "package"
+                        "package",
+                        "strip"
                       ]
                     },
                     "status": {
