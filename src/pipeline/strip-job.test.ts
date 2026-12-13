@@ -47,10 +47,12 @@ import {
   type StripSheetTarget
 } from './strip-job.js';
 import {
+  makeOscStripExtractor,
   stripFramePackCmdLine,
   stripJobName,
   stripSelectExpression,
-  stripSheetCmdLine
+  stripSheetCmdLine,
+  type OscStripJobApi
 } from './osc-strip-extract.js';
 
 // --- fakes ----------------------------------------------------------------
@@ -475,5 +477,125 @@ describe('manifest serialisation', () => {
     const { storage, puts } = makeStorage();
     await storage.putStream('k.json', Readable.from(Buffer.from('{"a":1}')), { maxBytes: 10 });
     expect(puts.get('k.json')).toBe('{"a":1}');
+  });
+});
+
+// --- the decode-pass COUNT is a measurement, not a constant -----------------
+//
+// `sourceDecodePasses` is what #1385 acceptance criterion 1 is read from, so a
+// run that never got as far as asking the service to decode anything must report
+// 0. The extractor reports dispatch through `StripFramePackHooks.onDispatched`
+// (strip-job.ts) and the orchestrator counts from that signal only.
+// Contract: src/data/job-repo.ts `Job.sourceDecodePasses` ("only ever 1 when a
+// decode pass was actually dispatched").
+describe('sourceDecodePasses only counts a dispatched decode', () => {
+  it('records 0 when the extraction fails before dispatch', async () => {
+    const jobs = new InMemoryJobRepository();
+    const { storage, puts } = makeStorage();
+    const calls: string[] = [];
+    const extractor: StripExtractor = {
+      // No onDispatched(): this is the credential / createJob failure shape —
+      // the service was never asked to decode a frame.
+      async extractFramePack() {
+        calls.push('pack');
+        throw new Error('service access token request failed with 401');
+      },
+      async tileSheet() {
+        calls.push('sheet');
+      }
+    };
+
+    const result = await runStripJob(
+      {
+        assetId: 'asset-nodispatch',
+        objectKey: 'sources/asset-nodispatch/video.mp4',
+        frameRate: 25,
+        frameCount: 1000
+      },
+      { jobs, storage, extractor, enabled: true }
+    );
+
+    expect(result.ran).toBe(true);
+    if (!result.ran) return;
+    expect(result.status).toBe('failed');
+    expect(result.sourceDecodePasses).toBe(0);
+    expect((await jobs.get(result.jobId))?.sourceDecodePasses).toBe(0);
+    expect(result.error).toContain('could not be dispatched');
+    // Nothing was tiled, nothing was published.
+    expect(calls).toEqual(['pack']);
+    expect(puts.size).toBe(0);
+    expect(result.manifestObjectKey).toBeUndefined();
+  });
+
+  it('records 1 when the extraction fails AFTER the decode was dispatched', async () => {
+    const jobs = new InMemoryJobRepository();
+    const { storage } = makeStorage();
+    const extractor: StripExtractor = {
+      async extractFramePack(_sourceUrl, _pack, hooks) {
+        // Dispatched, then the job ended on a non-success terminal status: the
+        // source decode DID happen (or was at least handed over), so it counts.
+        hooks?.onDispatched?.();
+        throw new Error('job ended with non-success status "Failed"');
+      },
+      async tileSheet() {}
+    };
+
+    const result = await runStripJob(
+      {
+        assetId: 'asset-dispatched',
+        objectKey: 'sources/asset-dispatched/video.mp4',
+        frameRate: 25,
+        frameCount: 1000
+      },
+      { jobs, storage, extractor, enabled: true }
+    );
+
+    expect(result.ran).toBe(true);
+    if (!result.ran) return;
+    expect(result.status).toBe('failed');
+    expect(result.sourceDecodePasses).toBe(1);
+    expect((await jobs.get(result.jobId))?.sourceDecodePasses).toBe(1);
+    expect(result.error).toContain('decode pass failed');
+  });
+
+  it('does not signal dispatch when the job cannot be created', async () => {
+    const attempted: string[] = [];
+    let dispatched = 0;
+    const api = {
+      context: { getServiceAccessToken: async () => 'sat' },
+      createJob: async () => {
+        attempted.push('createJob');
+        throw new Error('403 from the job API');
+      },
+      getJob: async () => ({ status: 'Unknown' }),
+      getLogsForInstance: async () => '',
+      removeJob: async () => {},
+      s3Endpoint: 'https://minio.invalid',
+      s3AccessKey: 'key',
+      s3SecretKey: 'secret',
+      s3Bucket: 'bucket'
+    } as unknown as OscStripJobApi;
+
+    const extractor = makeOscStripExtractor(api);
+    await expect(
+      extractor.extractFramePack(
+        'https://storage.invalid/src.mp4?sig=abc',
+        {
+          objectKey: 'thumbnails/a/strip/pack.mkv',
+          selectEveryFrames: 13,
+          tileWidth: 160,
+          tileHeight: 90,
+          quality: 2
+        },
+        {
+          onDispatched: () => {
+            dispatched += 1;
+          }
+        }
+      )
+    ).rejects.toThrow('403 from the job API');
+
+    expect(attempted).toEqual(['createJob']);
+    expect(dispatched).toBe(0);
   });
 });

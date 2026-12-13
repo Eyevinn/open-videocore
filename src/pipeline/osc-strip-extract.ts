@@ -106,7 +106,12 @@ import {
 import { FFPROBE_SERVICE_ID } from '../services/stack.js';
 import { pollOscJobUntilDone, DEFAULT_JOB_POLL_TIMEOUT_MS } from './osc-job-poll.js';
 import { captureJobLogs, OscJobError } from './osc-job-log.js';
-import type { StripExtractor, StripFramePackTarget, StripSheetTarget } from './strip-job.js';
+import type {
+  StripExtractor,
+  StripFramePackHooks,
+  StripFramePackTarget,
+  StripSheetTarget
+} from './strip-job.js';
 
 // The ONLY statuses that mean the job finished successfully. ALLOW-list, copied
 // from osc-clip.ts SUCCESS_STATUSES (issue #786).
@@ -250,12 +255,19 @@ export function stripSheetCmdLine(
 // (osc-job-log.ts header, #786) — and captureJobLogs redacts the presigned
 // source URL, which the ffmpeg-s3 log echoes in full (liveRun.findings SECURITY
 // NOTE).
+// `onDispatched` (pack jobs only) is called once the service has ACCEPTED the
+// job and not before, so the orchestrator can tell "the source was decoded (or
+// at least the decode was handed over)" from "nothing ever ran" — see
+// StripFramePackHooks in strip-job.ts. It deliberately fires after createJob
+// resolves: everything before that (the service access token, the create call
+// itself) can fail without the service decoding a single frame.
 async function runOneStripJob(
   api: OscStripJobApi,
   kind: 'pack' | 'sheet',
   cmdLineArgs: string,
   sat: string,
-  timeoutMs: number
+  timeoutMs: number,
+  onDispatched?: () => void
 ): Promise<void> {
   const name = stripJobName(kind);
   await api.createJob(api.context, FFPROBE_SERVICE_ID, sat, {
@@ -265,6 +277,7 @@ async function runOneStripJob(
     awsSecretAccessKey: api.s3SecretKey,
     s3EndpointUrl: api.s3Endpoint
   });
+  onDispatched?.();
 
   let failure: string | undefined;
   try {
@@ -297,14 +310,19 @@ async function runOneStripJob(
 // ever reads the pack object the first one wrote.
 export function makeOscStripExtractor(api: OscStripJobApi): StripExtractor {
   return {
-    async extractFramePack(sourceUrl: string, pack: StripFramePackTarget): Promise<void> {
+    async extractFramePack(
+      sourceUrl: string,
+      pack: StripFramePackTarget,
+      hooks?: StripFramePackHooks
+    ): Promise<void> {
       const sat = await api.context.getServiceAccessToken(FFPROBE_SERVICE_ID);
       await runOneStripJob(
         api,
         'pack',
         stripFramePackCmdLine(sourceUrl, pack, api.s3Bucket),
         sat,
-        api.packPollBudgetMs ?? DEFAULT_STRIP_PACK_POLL_BUDGET_MS
+        api.packPollBudgetMs ?? DEFAULT_STRIP_PACK_POLL_BUDGET_MS,
+        hooks?.onDispatched
       );
     },
 

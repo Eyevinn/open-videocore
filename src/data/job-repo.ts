@@ -154,8 +154,11 @@ export type Job = {
   // acceptance criterion 1 is read from ("the job record shows one decode, not
   // one per batch"), so it deliberately counts SOURCE decodes only and is
   // written once, as soon as the pass returns — a later tiling failure does not
-  // change the fact that the source was decoded exactly once. Undefined on
-  // every other job type and on a strip job that failed before decoding.
+  // change the fact that the source was decoded exactly once. It is a
+  // MEASUREMENT, so it is only ever 1 when a decode pass was actually dispatched
+  // to the extraction service: a strip job that failed before that (no tiles to
+  // extract, a credential or create-job failure) records `0`, never 1. Undefined
+  // on every other job type.
   sourceDecodePasses?: number;
   // --- Durable encode-attempt capture (ADR-012, #380) ---
   // Count of Encore dispatches for this transcode job; 1 on the first dispatch,

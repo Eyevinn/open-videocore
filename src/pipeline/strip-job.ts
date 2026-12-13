@@ -6,7 +6,9 @@
 // sheets per tier, stores the sheets and the serialised manifest under the
 // asset's strip prefix, and records the run as a `strip` job whose
 // `sourceDecodePasses` is 1 — #1385 acceptance criterion 1 ("the job record
-// shows one decode, not one per batch").
+// shows one decode, not one per batch"). That count is a MEASUREMENT, not a
+// constant: a run that fails before the decode pass is dispatched records 0,
+// because it decoded nothing (StripFramePackHooks below).
 //
 // OFF BY DEFAULT. Everything here is gated on `STRIP_JOBS_ENABLED` (default
 // off, same `=== 'true'` convention as `THUMBNAIL_MULTI_SIZE`
@@ -141,11 +143,33 @@ export type StripSheetTarget = {
   lastPackIndex: number;
 };
 
+// Progress signals the frame-pack extraction reports back to the orchestrator.
+//
+// WHY THIS EXISTS: `sourceDecodePasses` on the job record is a MEASUREMENT (the
+// field #1385 acceptance criterion 1 is read from), so it may only count a pass
+// that actually happened. An extraction can fail before the service has been
+// asked to decode anything at all — a credential/token failure, a create-job
+// rejection, a transport error on dispatch — and such a run decoded the source
+// zero times. The extractor therefore tells the orchestrator when the decode has
+// been DISPATCHED to the service, and only from that point is a pass counted.
+export type StripFramePackHooks = {
+  // Called exactly once, by the extractor, as soon as the frame-pack job has
+  // been accepted by the service (createJob returned). Everything after that
+  // point — polling, a non-success terminal status, a missing output object —
+  // happens to a job that was dispatched, so it still counts as one source
+  // decode pass attempt. Anything that throws BEFORE this fires counts as zero.
+  onDispatched?: () => void;
+};
+
 // The OSC-facing port. TWO operations, and the split between them is the
 // single-decode property itself: `extractFramePack` is the ONLY one that reads
 // the asset's source object; `tileSheet` reads the pack that call produced.
 export type StripExtractor = {
-  extractFramePack: (sourceUrl: string, pack: StripFramePackTarget) => Promise<void>;
+  extractFramePack: (
+    sourceUrl: string,
+    pack: StripFramePackTarget,
+    hooks?: StripFramePackHooks
+  ) => Promise<void>;
   tileSheet: (packObjectKey: string, sheet: StripSheetTarget) => Promise<void>;
 };
 
@@ -261,9 +285,12 @@ export type StripJobResult =
       ran: true;
       jobId: string;
       status: 'done' | 'failed';
-      // ALWAYS 1 on a run that reached the decode pass: the union of every
-      // tier's frames comes out of a single pass over the source, and the
-      // per-sheet tiling jobs read the intermediate pack instead.
+      // How many times THIS run decoded the source. 1 once the decode pass has
+      // been dispatched — and never more than 1 however many tiers and sheets
+      // the ladder has, because the union of every tier's frames comes out of
+      // that single pass and the per-sheet tiling jobs read the intermediate
+      // pack instead. 0 for a run that failed before the pass was dispatched
+      // (or that had no tiles to extract at all), which decoded nothing.
       sourceDecodePasses: number;
       manifest: StripManifest;
       // Written only when every planned sheet was confirmed in storage.
@@ -348,18 +375,30 @@ export async function runStripJob(
   // be reported and asserted, and so the pack's `selectEveryFrames` can never
   // silently disagree with the manifest it came from.
   const unionFrames = stripSourceFrames(manifest);
+  // Counts a pass only once the extraction reports the decode DISPATCHED (see
+  // StripFramePackHooks). A run that fails earlier than that — auth, createJob,
+  // transport — never asked the service to decode anything and must report 0,
+  // not 1: this number is the #1385 AC1 measurement, and a measurement that
+  // counts passes that did not happen is worse than no measurement.
   let sourceDecodePasses = 0;
   try {
-    await deps.extractor.extractFramePack(sourceUrl, pack);
-    // The decode HAPPENED, whatever the rest of the run does with it. Counted
-    // once and only once — there is no code path in this function that calls
+    await deps.extractor.extractFramePack(sourceUrl, pack, {
+      onDispatched: () => {
+        sourceDecodePasses = 1;
+      }
+    });
+    // Belt and braces: a success means the pack job ran, so the pass is counted
+    // even if an extractor implementation reports no dispatch signal. Still once
+    // and only once — there is no code path in this function that calls
     // extractFramePack twice.
     sourceDecodePasses = 1;
   } catch (err) {
-    sourceDecodePasses = 1;
+    // `sourceDecodePasses` is whatever the dispatch signal left it as: 1 for a
+    // dispatched pass that then failed (non-success status, timeout, no output),
+    // 0 for a failure before dispatch.
     return settleFailed(
-      `strip decode pass failed for asset "${assetId}" ` +
-        `(${unionFrames.length} frames requested): ${
+      `strip decode pass ${sourceDecodePasses === 1 ? 'failed' : 'could not be dispatched'} ` +
+        `for asset "${assetId}" (${unionFrames.length} frames requested): ${
           err instanceof Error ? err.message : String(err)
         }`,
       sourceDecodePasses
