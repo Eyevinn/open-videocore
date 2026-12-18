@@ -365,17 +365,23 @@ await app.register(helmet, {
 // surface as an opaque 404 on the first provision, possibly days later.
 //
 // Unset (the normal case) resolves to the legacy id, so existing deployments
-// boot and provision exactly as before. The resolved value is not yet consumed
-// by the provision path: wiring it into the create call waits on the second
-// object store's verified provisioning mapping (#1401 consumer tickets /
-// Eyevinn/agent-team-osc-dev#643). It is resolved anyway so the refusal is a
-// startup refusal today, which is what #1403 asks for.
+// boot and provision exactly as before.
+//
+// WHAT THE RESOLVED VALUE DOES AND DOES NOT DO, so this log line cannot be read
+// as more than it is (review finding 2 on PR #1407): routes/provision.ts reads
+// the same variable and RECORDS the resolved id on every stack it provisions
+// (StackConfig.objectStoreServiceId). It does NOT change which service is
+// CREATED — the create mapping for the second object store is deferred to the
+// #1401 consumer tickets (#1404/#1405) — so a value naming a store this build
+// cannot create is refused per provision request, not applied. This call exists
+// to make an unknown value a startup refusal; the value logged below is
+// informational.
 const defaultObjectStoreServiceId = resolveDefaultObjectStoreServiceId(
   process.env
 );
 app.log.info(
   { defaultObjectStoreServiceId },
-  'default object-store service id for new stacks'
+  'DEFAULT_OBJECT_STORE_SERVICE_ID accepted at startup; recorded on newly provisioned stacks (the created object store is unchanged until the #1401 consumer tickets land)'
 );
 
 // OSC context — reads OSC_ACCESS_TOKEN from environment.

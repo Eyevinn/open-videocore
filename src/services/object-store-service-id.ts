@@ -21,8 +21,11 @@
 //      value aborts boot with a message naming the variable, the bad value and
 //      the accepted set, rather than failing later as an opaque OSC 404 on a
 //      serviceId that does not exist in the catalog.
-//   3. The read path (resolveObjectStoreServiceId) that turns "a stack" into
-//      "the serviceId its object store runs as".
+//   3. The read path that turns "a stack" into "the serviceId its object store
+//      runs as", in two forms: resolveObjectStoreServiceId (never rewrites a
+//      stored id) and requireObjectStoreServiceId (the same answer, VALIDATED
+//      against the accepted set, throwing on a record this build does not know
+//      — the use-site equivalent of the startup refusal).
 //
 // WHERE PER-STACK CONFIG IS PERSISTED (the "Unverified" question in #1403)
 //
@@ -140,6 +143,29 @@ export function resolveDefaultObjectStoreServiceId(
   return value;
 }
 
+// The rule tying the CONFIGURED default to what a provision run can actually
+// create (review finding 1 on PR #1407). A stack's record and the instance a
+// run created are one fact: the write side may record the configured id, but
+// only if that is the service it builds. Returns the refusal message when the
+// two disagree, or undefined when they agree (the normal case).
+//
+// Separate from the route so it is directly testable and so the message names
+// both ids in one place. The refusal is PER PROVISION, not at startup: #1403
+// requires an accepted-but-not-yet-provisionable id to pass startup validation,
+// so the failure has to land where the discrepancy actually matters.
+export function objectStoreProvisionRefusal(
+  configured: string,
+  provisionable: string
+): string | undefined {
+  if (configured === provisionable) return undefined;
+  return (
+    `${DEFAULT_OBJECT_STORE_SERVICE_ID_ENV}="${configured}" ` +
+    `cannot be provisioned by this build, which creates "${provisionable}". ` +
+    `Provisioning on it lands with the consumer tickets under #1401; ` +
+    `unset the variable (or set it to "${provisionable}") to provision now.`
+  );
+}
+
 // The minimum a caller must know about a stack to resolve its object store: the
 // optional recorded serviceId. Structurally satisfied by `StackConfig`
 // (services/param-store.ts) without importing it, so this module stays free of
@@ -159,8 +185,22 @@ export type ObjectStoreServiceIdRecord = {
 // value — and a read path that silently rewrote a stored id to the legacy one
 // would point a live stack at the wrong object store, which is precisely the
 // silent mis-route ADR-027 / #1093 forbid. A stack recorded with an id this
-// build does not recognise must fail loudly where it is USED, not be quietly
-// re-pointed here.
+// build does not recognise must fail loudly where it is USED
+// (requireObjectStoreServiceId below), not be quietly re-pointed here.
+//
+// TYPED OVERLOAD for the no-stack call (review finding 3): called with a literal
+// `undefined` — the STACK_SERVICES case, where there is no stack yet — the
+// result is statically the legacy id, so `STACK_SERVICES[n].serviceId` keeps the
+// narrow `'minio-minio'` literal type it had as an inline constant instead of
+// widening to `string`. Every other caller passes a stack record and gets
+// `string`, because a record written by an older or newer build can hold
+// anything.
+export function resolveObjectStoreServiceId(
+  stack: undefined
+): typeof LEGACY_OBJECT_STORE_SERVICE_ID;
+export function resolveObjectStoreServiceId(
+  stack: ObjectStoreServiceIdRecord | undefined
+): string;
 export function resolveObjectStoreServiceId(
   stack: ObjectStoreServiceIdRecord | undefined
 ): string {
@@ -169,4 +209,48 @@ export function resolveObjectStoreServiceId(
     return LEGACY_OBJECT_STORE_SERVICE_ID;
   }
   return recorded;
+}
+
+// Thrown when a STACK RECORD carries an object-store serviceId this build does
+// not know. Distinct from UnknownObjectStoreServiceIdError (a configuration
+// refusal at startup) because the operator action differs: the configured value
+// is a typo to fix, whereas a recorded value came from a build that knew an id
+// this one does not — the deployment was rolled back, or the record was edited
+// out of band. Both carry the offending value and the accepted set.
+export class UnknownRecordedObjectStoreServiceIdError extends Error {
+  readonly value: string;
+  constructor(value: string) {
+    super(
+      `stack records objectStoreServiceId="${value}", which is not a known object-store service id. ` +
+        `Accepted values: ${OBJECT_STORE_SERVICE_IDS.join(', ')}. ` +
+        `Refusing to use it: re-pointing the stack at ${LEGACY_OBJECT_STORE_SERVICE_ID} instead would address a different object store than the one this stack was provisioned on.`
+    );
+    this.name = 'UnknownRecordedObjectStoreServiceIdError';
+    this.value = value;
+  }
+}
+
+// The fail-loud read path (review finding 4): the stack's object-store
+// serviceId, VALIDATED against the accepted set, or a throw.
+//
+// resolveObjectStoreServiceId above is deliberately lenient — it never rewrites
+// a stored id — but "never rewritten" must not mean "silently handed to the OSC
+// catalog as a key nobody recognises". A consumer that is about to ADDRESS the
+// object store (look up its in-cluster endpoint, create an instance, tear one
+// down) calls this instead, so an unrecognised record fails with a named error
+// at the point of use, exactly as an unrecognised configured default fails at
+// startup, rather than surfacing as an opaque 404.
+//
+// Absence still resolves to the legacy id (a stack provisioned before #1403 is
+// a valid, known stack), so this is a strict superset of the resolver's
+// contract. The narrowed return type is the point: callers get
+// `ObjectStoreServiceId`, not `string`, and so cannot forget the check.
+export function requireObjectStoreServiceId(
+  stack: ObjectStoreServiceIdRecord | undefined
+): ObjectStoreServiceId {
+  const resolved = resolveObjectStoreServiceId(stack);
+  if (!isObjectStoreServiceId(resolved)) {
+    throw new UnknownRecordedObjectStoreServiceIdError(resolved);
+  }
+  return resolved;
 }

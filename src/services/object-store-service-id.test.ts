@@ -37,7 +37,10 @@ import {
   LEGACY_OBJECT_STORE_SERVICE_ID,
   OBJECT_STORE_SERVICE_IDS,
   UnknownObjectStoreServiceIdError,
+  UnknownRecordedObjectStoreServiceIdError,
   isObjectStoreServiceId,
+  objectStoreProvisionRefusal,
+  requireObjectStoreServiceId,
   resolveDefaultObjectStoreServiceId,
   resolveObjectStoreServiceId
 } from './object-store-service-id.js';
@@ -268,6 +271,130 @@ describe('STACK_SERVICES reads the object store through the resolver (#1403)', (
     expect(stackSource).toContain(
       "{ serviceId: resolveObjectStoreServiceId(undefined), role: 'storage' }"
     );
+  });
+});
+
+// ── Added for review findings 3, 4 and 5 on PR #1407 ─────────────────────────
+// The blocks above pin the resolver's lenient contract and assert the three
+// production read sites against source text. These blocks EXECUTE the
+// validation instead: the fail-loud read path, the configured-vs-provisionable
+// rule the provision route now enforces, and the narrow type STACK_SERVICES
+// depends on. Additive only — nothing above is changed.
+
+describe('requireObjectStoreServiceId — fail-loud read path (#1407 finding 4)', () => {
+  it('returns the legacy id for a stack with no record', () => {
+    expect(requireObjectStoreServiceId(stackConfig())).toBe('minio-minio');
+    expect(requireObjectStoreServiceId(undefined)).toBe(
+      LEGACY_OBJECT_STORE_SERVICE_ID
+    );
+    expect(
+      requireObjectStoreServiceId(stackConfig({ objectStoreServiceId: '' }))
+    ).toBe('minio-minio');
+  });
+
+  it('returns every accepted recorded id unchanged', () => {
+    for (const id of OBJECT_STORE_SERVICE_IDS) {
+      expect(
+        requireObjectStoreServiceId(stackConfig({ objectStoreServiceId: id }))
+      ).toBe(id);
+    }
+  });
+
+  it('REFUSES an unknown recorded id instead of returning it', () => {
+    // The use-site equivalent of the startup refusal: a record this build does
+    // not know is not silently handed to the catalog as a lookup key, and is
+    // not quietly re-pointed at the legacy store either.
+    expect(() =>
+      requireObjectStoreServiceId(
+        stackConfig({ objectStoreServiceId: 'some-future-store' })
+      )
+    ).toThrow(UnknownRecordedObjectStoreServiceIdError);
+  });
+
+  it('names the recorded value and the accepted set in the refusal', () => {
+    let message = '';
+    try {
+      requireObjectStoreServiceId(
+        stackConfig({ objectStoreServiceId: 'some-future-store' })
+      );
+    } catch (err) {
+      message = err instanceof Error ? err.message : String(err);
+    }
+    expect(message).toContain('objectStoreServiceId');
+    expect(message).toContain('some-future-store');
+    for (const id of OBJECT_STORE_SERVICE_IDS) {
+      expect(message).toContain(id);
+    }
+  });
+
+  it('carries the offending value on the error for a caller to log', () => {
+    try {
+      requireObjectStoreServiceId(
+        stackConfig({ objectStoreServiceId: 'MinIO-Minio' })
+      );
+      expect.unreachable('a wrong-case recorded id must be refused');
+    } catch (err) {
+      expect(err).toBeInstanceOf(UnknownRecordedObjectStoreServiceIdError);
+      expect((err as UnknownRecordedObjectStoreServiceIdError).value).toBe(
+        'MinIO-Minio'
+      );
+    }
+  });
+});
+
+describe('objectStoreProvisionRefusal — record matches what is created (#1407 finding 1)', () => {
+  it('allows a provision when the configured default is what this build creates', () => {
+    expect(
+      objectStoreProvisionRefusal('minio-minio', 'minio-minio')
+    ).toBeUndefined();
+  });
+
+  it('refuses a provision when the configured default cannot be created', () => {
+    // Recording 'pgsty-silo' against a 'minio-minio' instance would make the
+    // stack's own record name an object store it was never built on.
+    const refusal = objectStoreProvisionRefusal('pgsty-silo', 'minio-minio');
+    expect(refusal).toBeTypeOf('string');
+    expect(refusal).toContain(DEFAULT_OBJECT_STORE_SERVICE_ID_ENV);
+    expect(refusal).toContain('pgsty-silo');
+    expect(refusal).toContain('minio-minio');
+  });
+
+  it('is the rule the provision route applies to the configured default', () => {
+    // Both inputs the route passes are derived values, so the rule is checked
+    // here against the same pair: what the environment selects, and what
+    // STACK_SERVICES says a run creates.
+    const provisionable = STACK_SERVICES.find(
+      (s) => s.role === 'storage'
+    )?.serviceId;
+    expect(
+      objectStoreProvisionRefusal(
+        resolveDefaultObjectStoreServiceId({}),
+        provisionable as string
+      )
+    ).toBeUndefined();
+    expect(
+      objectStoreProvisionRefusal(
+        resolveDefaultObjectStoreServiceId({
+          [DEFAULT_OBJECT_STORE_SERVICE_ID_ENV]: 'pgsty-silo'
+        }),
+        provisionable as string
+      )
+    ).toContain('pgsty-silo');
+  });
+});
+
+describe('the no-stack resolution keeps its narrow type (#1407 finding 3)', () => {
+  it('types the no-stack result as the legacy id, not string', () => {
+    // Compile-time assertion: this assignment only type-checks while
+    // resolveObjectStoreServiceId(undefined) returns the literal type, which is
+    // what keeps STACK_SERVICES' storage serviceId from widening to `string`.
+    const narrow: typeof LEGACY_OBJECT_STORE_SERVICE_ID =
+      resolveObjectStoreServiceId(undefined);
+    expect(narrow).toBe('minio-minio');
+    const storage: 'minio-minio' | undefined = STACK_SERVICES.find(
+      (s) => s.role === 'storage'
+    )?.serviceId;
+    expect(storage).toBe('minio-minio');
   });
 });
 

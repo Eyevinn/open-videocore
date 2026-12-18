@@ -50,6 +50,12 @@ import {
   SCENE_DETECT_SERVICE_ID,
   STACK_SERVICES
 } from '../services/stack.js';
+// The configured default object store for NEW stacks (issue #1403). This route
+// is the write side: it records the resolved id on every stack it provisions.
+import {
+  objectStoreProvisionRefusal,
+  resolveDefaultObjectStoreServiceId
+} from '../services/object-store-service-id.js';
 import {
   LEGACY_OBJECT_STORE_ACCESS_KEY_ID,
   MINIMUM_OBJECT_STORE_SEED_ENTROPY_BITS,
@@ -121,22 +127,46 @@ import type { WorkspaceEncoreScalerRegistry } from '../encore-scaler/workspace-r
 const SOURCE_BUCKET = DEFAULT_SOURCE_BUCKET;
 const PACKAGED_BUCKET = DEFAULT_PACKAGED_BUCKET;
 
-// The object-store serviceId this route creates AND records on every stack it
-// provisions (issue #1403, StackConfig.objectStoreServiceId). Derived from the
-// `storage` entry of STACK_SERVICES — the single source of truth for what a
-// provision run creates — so the id written into the stack record can never
-// disagree with the instance actually created. The fallback keeps this total
-// for the type checker only; STACK_SERVICES always carries a storage role.
-//
-// This is where the configured default for new stacks
-// (resolveDefaultObjectStoreServiceId, services/object-store-service-id.ts)
-// will be consumed once the second object store's provisioning mapping is
-// verified against the live catalog (Eyevinn/agent-team-osc-dev#643 / the #1401
-// consumer tickets). Until then this route creates the legacy object store and
-// records exactly that, rather than recording a service it did not create.
-const PROVISIONED_OBJECT_STORE_SERVICE_ID: string =
+// The object store this route can actually CREATE: the `storage` entry of
+// STACK_SERVICES, the single source of truth for what a provision run creates.
+// The fallback keeps this total for the type checker only; STACK_SERVICES
+// always carries a storage role.
+const PROVISIONABLE_OBJECT_STORE_SERVICE_ID: string =
   STACK_SERVICES.find((s) => s.role === 'storage')?.serviceId ??
   OBJECT_STORE_SERVICE_ID;
+
+// The object-store serviceId this route RECORDS on every stack it provisions
+// (issue #1403, StackConfig.objectStoreServiceId): the deployment's configured
+// default for new stacks, DEFAULT_OBJECT_STORE_SERVICE_ID. Read at module scope
+// so an unrecognised value refuses startup (the same refusal main.ts makes) and
+// so one run cannot record a different id from another.
+//
+// Setting the variable therefore changes what new stacks record — before this
+// the resolved default was only logged and the record was pinned to the legacy
+// id, which is what review finding 1 on PR #1407 rejected.
+//
+// It does NOT change what is created. The create call below carries the legacy
+// object store's own create body, and the create/namespace mapping for any
+// other accepted id needs live catalog introspection, which is deferred to the
+// #1401 consumer tickets (#1404/#1405). So a configured default this route
+// cannot create is REFUSED per request (objectStoreRecordRefusal) rather
+// than recorded against an instance of a different service: a stack whose
+// record named a store it was not built on would send every later reader to the
+// wrong place, the silent mis-route ADR-027 / #1093 forbid.
+const PROVISIONED_OBJECT_STORE_SERVICE_ID: string =
+  resolveDefaultObjectStoreServiceId();
+
+// Whether this build may provision at all with the configured default: the
+// record and the created instance are one fact, and this route may not split
+// them. The rule and its message live in services/object-store-service-id.ts
+// (objectStoreProvisionRefusal) so they are unit-testable; undefined means the
+// two agree (the normal case: the variable is unset, or set to the legacy id).
+function objectStoreRecordRefusal(): string | undefined {
+  return objectStoreProvisionRefusal(
+    PROVISIONED_OBJECT_STORE_SERVICE_ID,
+    PROVISIONABLE_OBJECT_STORE_SERVICE_ID
+  );
+}
 
 // The two buckets a provisioned stack CANNOT work without: ingest lands in the
 // source bucket and packaged output lands in the packaged bucket, so a failure
@@ -1001,6 +1031,34 @@ export const provisionRouter: FastifyPluginAsync<ProvisionRouterOptions> = async
             'requested storage redirection cannot be honoured: ' +
             redirectionErrors.map((e) => e.field).join(', '),
           unsupported: redirectionErrors
+        });
+      }
+
+      // The stack's object-store record and the instance this run creates must
+      // be the same fact (issue #1403). If the configured default names an
+      // object store this build cannot create, refuse BEFORE anything is
+      // created, naming both ids — the same fail-loud shape as the startup
+      // refusal of an unknown value, rather than provisioning one store and
+      // recording another.
+      const objectStoreRefusal = objectStoreRecordRefusal();
+      if (objectStoreRefusal) {
+        app.log.error(
+          {
+            configured: PROVISIONED_OBJECT_STORE_SERVICE_ID,
+            provisionable: PROVISIONABLE_OBJECT_STORE_SERVICE_ID
+          },
+          'provision refused: configured default object store cannot be provisioned by this build'
+        );
+        // Raised on Fastify's error path rather than sent as a declared
+        // response: the request/response contract of this route
+        // (requestSchema/acceptedSchema, and openapi.json) is the API design's
+        // to change, and a server-side misconfiguration is not part of the
+        // caller-facing shape. `statusCode` follows the repo idiom for
+        // status-carrying errors (services/storage-backend-registry.ts,
+        // `readonly statusCode = 400`), so this surfaces as 501 Not Implemented
+        // carrying the message above.
+        throw Object.assign(new Error(objectStoreRefusal), {
+          statusCode: 501
         });
       }
       // Which optional pipeline services this request opted into (#216). Absent
