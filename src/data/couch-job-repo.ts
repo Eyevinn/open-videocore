@@ -213,6 +213,8 @@ function toDoc(job: Job): Record<string, unknown> {
     renditionAssetIds: job.renditionAssetIds,
     packagingId: job.packagingId,
     outputPrefix: job.outputPrefix,
+    // Strip-job source-decode count (#1391).
+    sourceDecodePasses: job.sourceDecodePasses,
     encodeAttempts: job.encodeAttempts,
     encodeAttemptLog: job.encodeAttemptLog,
     interrupted: job.interrupted,
@@ -258,6 +260,7 @@ function fromDoc(doc: StoredDoc): Job {
     renditionAssetIds: doc['renditionAssetIds'] as string[] | undefined,
     packagingId: doc['packagingId'] as string | undefined,
     outputPrefix: doc['outputPrefix'] as string | undefined,
+    sourceDecodePasses: doc['sourceDecodePasses'] as number | undefined,
     encodeAttempts: doc['encodeAttempts'] as number | undefined,
     encodeAttemptLog: doc['encodeAttemptLog'] as EncodeAttempt[] | undefined,
     interrupted: doc['interrupted'] as boolean | undefined,
