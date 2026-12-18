@@ -397,6 +397,26 @@
                 }
               }
             }
+          },
+          "501": {
+            "description": "Provisioning refused by this deployment\u2019s own configuration: DEFAULT_OBJECT_STORE_SERVICE_ID names an object store this build cannot create, so a stack would be recorded against a store it was not built on. `error` names both the configured and the provisionable service id. Nothing is created and no stack record is written; unset the variable, or set it to the provisionable id, to provision.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "properties": {
+                    "error": {
+                      "type": "string"
+                    }
+                  },
+                  "required": [
+                    "error"
+                  ],
+                  "additionalProperties": false,
+                  "description": "Provisioning refused by this deployment\u2019s own configuration: DEFAULT_OBJECT_STORE_SERVICE_ID names an object store this build cannot create, so a stack would be recorded against a store it was not built on. `error` names both the configured and the provisionable service id. Nothing is created and no stack record is written; unset the variable, or set it to the provisionable id, to provision."
+                }
+              }
+            }
           }
         }
       },

@@ -119,6 +119,9 @@ Response 202 (application/json)
   "status": "pending"
 }
 
+  Response 501
+Provisioning refused by this deployment’s own configuration: DEFAULT_OBJECT_STORE_SERVICE_ID names an object store this build cannot create, so a stack would be recorded against a store it was not built on. error names both the configured and the provisionable service id. Nothing is created and no stack record is written; unset the variable, or set it to the provisionable id, to provision.
+
   GET /api/v1/provision/operations
 
   List provisioning operations.

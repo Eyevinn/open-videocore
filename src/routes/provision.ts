@@ -1008,7 +1008,32 @@ export const provisionRouter: FastifyPluginAsync<ProvisionRouterOptions> = async
         body: requestSchema,
         response: {
           202: acceptedSchema,
-          400: redirectionErrorSchema
+          400: redirectionErrorSchema,
+          // Server-side misconfiguration: the configured default object store
+          // cannot be provisioned by this build (issue #1403, review finding A
+          // on PR #1407). DECLARED rather than left to the error path, because
+          // a caller that gets this status needs it in the contract — the same
+          // misconfiguration class the GET / route on this very prefix already
+          // declares (`501: notConfiguredSchema`, the parameter-store-not-
+          // configured refusal), so this route family answers for it in one
+          // shape.
+          //
+          // Described rather than left as the "Default Response" placeholder so
+          // the generated reference renders it (scripts/generate-docs.ts
+          // `documentedErrorResponses` prints only 4xx/5xx responses carrying a
+          // real description) and README's documented 501 has a counterpart in
+          // the spec and the docs site. Same `.describe()` idiom as the
+          // documented failures on DELETE /api/v1/collections/{id}
+          // (routes/collections.ts `errorSchema.describe(...)`, issue #925).
+          501: notConfiguredSchema.describe(
+            'Provisioning refused by this deployment’s own configuration: ' +
+              'DEFAULT_OBJECT_STORE_SERVICE_ID names an object store this ' +
+              'build cannot create, so a stack would be recorded against a ' +
+              'store it was not built on. `error` names both the configured ' +
+              'and the provisionable service id. Nothing is created and no ' +
+              'stack record is written; unset the variable, or set it to the ' +
+              'provisionable id, to provision.'
+          )
         }
       }
     },
@@ -1049,17 +1074,15 @@ export const provisionRouter: FastifyPluginAsync<ProvisionRouterOptions> = async
           },
           'provision refused: configured default object store cannot be provisioned by this build'
         );
-        // Raised on Fastify's error path rather than sent as a declared
-        // response: the request/response contract of this route
-        // (requestSchema/acceptedSchema, and openapi.json) is the API design's
-        // to change, and a server-side misconfiguration is not part of the
-        // caller-facing shape. `statusCode` follows the repo idiom for
-        // status-carrying errors (services/storage-backend-registry.ts,
-        // `readonly statusCode = 400`), so this surfaces as 501 Not Implemented
-        // carrying the message above.
-        throw Object.assign(new Error(objectStoreRefusal), {
-          statusCode: 501
-        });
+        // Sent as the DECLARED 501 of this route (schema above), not thrown on
+        // Fastify's error path: the refusal message names both ids and must
+        // reach the caller intact, and a declared response schema is also what
+        // serialises an error payload for a status it covers — so an error-path
+        // throw here would be narrowed to Fastify's own
+        // `{error: 'Not Implemented'}` and lose the message. Shape and idiom are
+        // the GET / refusal on this prefix verbatim: `reply.code(501).send({
+        // error: ... })` against `notConfiguredSchema`.
+        return reply.code(501).send({ error: objectStoreRefusal });
       }
       // Which optional pipeline services this request opted into (#216). Absent
       // `options` (or absent flags) means opted out — nothing extra is created.
