@@ -158,6 +158,23 @@ export type StackConfig = {
   // credential (removed, with the stacks migrated, by #1096). Present means the
   // stack's object store was created with its own credential.
   objectStoreAccessKeyId?: string;
+  // The OSC serviceId of the object store this stack was PROVISIONED ON (issue
+  // #1403, part of #1401). Recorded by the provision route from the serviceId it
+  // actually created, so a stack carries its own object-store identity instead
+  // of every reader assuming the one deployment-wide constant
+  // (OBJECT_STORE_SERVICE_ID, now a deprecated alias). NON-SECRET: an OSC
+  // catalog key.
+  //
+  // Read it with resolveObjectStoreServiceId(config)
+  // (services/object-store-service-id.ts) — never directly — so absence is
+  // interpreted in one place.
+  //
+  // Optional for back-compat, mirroring `status?` / `objectStoreAccessKeyId`
+  // above: a stack provisioned before this field existed has no value here and
+  // MUST still load. Absence means the stack predates there being a choice, so
+  // it resolves to the legacy id ('minio-minio'); it does NOT mean "use whatever
+  // this deployment's default is now".
+  objectStoreServiceId?: string;
   // The Valkey queue key this stack's on-demand packager consumes. Every
   // packager listens on the same shared Valkey, so a packager provisioned for a
   // non-first stack gets its own key (packagerQueueForStack) — otherwise any

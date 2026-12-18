@@ -29,6 +29,12 @@
 // means a freshly provisioned stack creates NO packager instance and mints no
 // packager secrets/tokens until packaging is actually used — the shared queue
 // (valkey-io-valkey), database and storage are unaffected.
+
+import {
+  LEGACY_OBJECT_STORE_SERVICE_ID,
+  resolveObjectStoreServiceId
+} from './object-store-service-id.js';
+
 // The object-store serviceId. Exported as its own constant (rather than only
 // living inline in STACK_SERVICES below) because two other paths need to match
 // on it by identity rather than by position: the deprovision ordering, and the
@@ -37,7 +43,16 @@
 // `getInternalEndpoint(context, serviceId, instanceName, token)`. On the
 // platform the Kubernetes namespace an instance runs in is named after its
 // serviceId, so this string is also the object store's namespace.
-export const OBJECT_STORE_SERVICE_ID = 'minio-minio' as const;
+//
+// @deprecated since #1403. The object store is a PER-STACK property now, not a
+// deployment constant: read it with `resolveObjectStoreServiceId(stack)`
+// (services/object-store-service-id.ts), which returns the stack's recorded
+// `StackConfig.objectStoreServiceId` and falls back to this legacy id for a
+// stack that has no record. This alias is kept — pointing at exactly the value
+// it always had — so the consumers listed in #1401 keep compiling and behaving
+// identically until their own tickets migrate them to the resolver; it is NOT a
+// statement about any particular stack's object store.
+export const OBJECT_STORE_SERVICE_ID = LEGACY_OBJECT_STORE_SERVICE_ID;
 
 // The queue (Valkey) serviceId. Exported as its own constant for the same
 // reason as OBJECT_STORE_SERVICE_ID above: paths that must match this service
@@ -48,8 +63,22 @@ export const OBJECT_STORE_SERVICE_ID = 'minio-minio' as const;
 // so "is it still there?" decides what background work may stay bound to it.
 export const QUEUE_SERVICE_ID = 'valkey-io-valkey' as const;
 
+// The storage entry's serviceId goes through the resolver (#1403) rather than
+// reading the legacy constant directly, so this list has exactly ONE way of
+// answering "which object store?" and it is the same function every consumer
+// calls. STACK_SERVICES describes a stack that does not exist yet — the set of
+// services a provision run creates — so there is no stack to resolve against
+// and the resolver is called with `undefined`, which by contract yields the
+// legacy id. That keeps today's provisioning byte-identical while removing the
+// last place where the object-store serviceId is an inline literal. Pointing a
+// NEW stack at a different object store is the configured default's job
+// (resolveDefaultObjectStoreServiceId) and is wired up by the #1401 consumer
+// tickets once the pgsty-silo provisioning mapping is verified
+// (Eyevinn/agent-team-osc-dev#643) — it is deliberately not short-circuited
+// here, because this constant is also read by teardown and readiness, which
+// must describe what EXISTING stacks were built from.
 export const STACK_SERVICES = [
-  { serviceId: OBJECT_STORE_SERVICE_ID, role: 'storage' },
+  { serviceId: resolveObjectStoreServiceId(undefined), role: 'storage' },
   { serviceId: 'apache-couchdb', role: 'database' },
   { serviceId: QUEUE_SERVICE_ID, role: 'queue' }
 ] as const;
