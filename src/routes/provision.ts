@@ -121,6 +121,23 @@ import type { WorkspaceEncoreScalerRegistry } from '../encore-scaler/workspace-r
 const SOURCE_BUCKET = DEFAULT_SOURCE_BUCKET;
 const PACKAGED_BUCKET = DEFAULT_PACKAGED_BUCKET;
 
+// The object-store serviceId this route creates AND records on every stack it
+// provisions (issue #1403, StackConfig.objectStoreServiceId). Derived from the
+// `storage` entry of STACK_SERVICES — the single source of truth for what a
+// provision run creates — so the id written into the stack record can never
+// disagree with the instance actually created. The fallback keeps this total
+// for the type checker only; STACK_SERVICES always carries a storage role.
+//
+// This is where the configured default for new stacks
+// (resolveDefaultObjectStoreServiceId, services/object-store-service-id.ts)
+// will be consumed once the second object store's provisioning mapping is
+// verified against the live catalog (Eyevinn/agent-team-osc-dev#643 / the #1401
+// consumer tickets). Until then this route creates the legacy object store and
+// records exactly that, rather than recording a service it did not create.
+const PROVISIONED_OBJECT_STORE_SERVICE_ID: string =
+  STACK_SERVICES.find((s) => s.role === 'storage')?.serviceId ??
+  OBJECT_STORE_SERVICE_ID;
+
 // The two buckets a provisioned stack CANNOT work without: ingest lands in the
 // source bucket and packaged output lands in the packaged bucket, so a failure
 // to create either must fail the provision. The profiles bucket
@@ -1557,6 +1574,11 @@ export const provisionRouter: FastifyPluginAsync<ProvisionRouterOptions> = async
                           objectStorePlan.credential.accessKeyId
                       }
                     : {}),
+                  // The object store this run is about to create (issue #1403).
+                  // Recorded on the marker as well as the final write, so a
+                  // stack whose provision never completed still says which
+                  // object store its surviving instance belongs to.
+                  objectStoreServiceId: PROVISIONED_OBJECT_STORE_SERVICE_ID,
                   storage: storageMetadata,
                   services: []
                 });
@@ -2236,6 +2258,13 @@ export const provisionRouter: FastifyPluginAsync<ProvisionRouterOptions> = async
             ...(objectStorePlan.perStack
               ? { objectStoreAccessKeyId: objectStorePlan.credential.accessKeyId }
               : {}),
+            // The object store this stack was provisioned on (issue #1403).
+            // Written unconditionally — every provisioned stack has exactly one
+            // — so readers go through resolveObjectStoreServiceId instead of
+            // assuming the deployment-wide legacy constant. Only a stack
+            // provisioned before #1403 lacks the field, and absence resolves to
+            // the legacy id.
+            objectStoreServiceId: PROVISIONED_OBJECT_STORE_SERVICE_ID,
             // Non-secret storage backend metadata (issue #211). Secrets are
             // never included — only bucket/endpointUrl/region + backend type.
             storage: storageMetadata,
@@ -2462,6 +2491,11 @@ export const provisionRouter: FastifyPluginAsync<ProvisionRouterOptions> = async
                         objectStorePlan.credential.accessKeyId
                     }
                   : {}),
+                // Preserve the object-store serviceId on the partial write
+                // (issue #1403), for the same reason as the access key id: a
+                // surviving object-store instance belongs to this service, and
+                // a retry (or deprovision) must read back which one.
+                objectStoreServiceId: PROVISIONED_OBJECT_STORE_SERVICE_ID,
                 // Preserve the requested storage backend metadata on the partial
                 // write so deprovision/downstream can still resolve it (#211).
                 storage: storageMetadata,

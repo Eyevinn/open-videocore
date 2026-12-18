@@ -44,6 +44,7 @@ import {
   type SecretStore
 } from './services/storage-backend-registry.js';
 import { PACKAGER_SERVICE_ID } from './services/stack.js';
+import { resolveDefaultObjectStoreServiceId } from './services/object-store-service-id.js';
 import { resolveScalerBootConfig } from './services/scaler-boot-config.js';
 import { assetsRouter } from './routes/assets.js';
 import { assetUploadRouter, type StorageFactory } from './routes/asset-upload.js';
@@ -354,6 +355,28 @@ await app.register(helmet, {
     }
   }
 });
+
+// Default object-store serviceId for NEW stacks (issue #1403), from
+// DEFAULT_OBJECT_STORE_SERVICE_ID. VALIDATED HERE, AT STARTUP: an unrecognised
+// value throws UnknownObjectStoreServiceIdError from this module-scope call and
+// the process refuses to boot with a message naming the variable, the bad value
+// and the accepted set. That is the point of reading it here rather than at
+// first use — a serviceId is an OSC catalog key, so a typo would otherwise
+// surface as an opaque 404 on the first provision, possibly days later.
+//
+// Unset (the normal case) resolves to the legacy id, so existing deployments
+// boot and provision exactly as before. The resolved value is not yet consumed
+// by the provision path: wiring it into the create call waits on the second
+// object store's verified provisioning mapping (#1401 consumer tickets /
+// Eyevinn/agent-team-osc-dev#643). It is resolved anyway so the refusal is a
+// startup refusal today, which is what #1403 asks for.
+const defaultObjectStoreServiceId = resolveDefaultObjectStoreServiceId(
+  process.env
+);
+app.log.info(
+  { defaultObjectStoreServiceId },
+  'default object-store service id for new stacks'
+);
 
 // OSC context — reads OSC_ACCESS_TOKEN from environment.
 // On OSC this is injected at runtime; locally set it in .env.
