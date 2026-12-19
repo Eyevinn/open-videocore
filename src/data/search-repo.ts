@@ -24,7 +24,8 @@ export const DEFAULT_PAGE_SIZE = 20;
 export const MAX_PAGE_SIZE = 100;
 
 export interface SearchQuery {
-  // Free-text query matched against name/description (case-insensitive).
+  // Free-text query matched against name/description (case-insensitive, and
+  // accent-insensitive except for `å ä ö` — see foldForSearch, issue #1406).
   q?: string;
   // Asset tags; an asset matches when it carries all requested tags.
   tags?: string[];
@@ -271,10 +272,66 @@ export function collectionTags(collection: Collection): string[] {
   return Array.isArray(tags) ? tags.filter((t): t is string => typeof t === 'string') : [];
 }
 
+// Combining marks that are ALWAYS stripped by the free-text fold (issue #1406):
+// the whole Combining Diacritical Marks block U+0300–U+036F except the ring
+// above (U+030A) and the diaeresis (U+0308), which are handled by the second
+// alternative below. Written as two ranges around the two exceptions rather than
+// as a negated class so the exception is visible in the pattern itself.
+//
+// The second alternative strips the ring/diaeresis too, but ONLY when it does
+// not sit on `a`/`A`/`o`/`O` — i.e. everywhere `å ä ö Å Ä Ö` are not what the
+// pair spells. `ü` is folded to `u` by it (the diaeresis follows `u`), `ï` to
+// `i`, while `ä` and `ö` keep their mark and recompose.
+//
+// CONTRACT (CLAUDE.md rule 7): ECMA-262 `String.prototype.normalize` (ES2015,
+// §22.1.3.13) with the "NFD"/"NFC" forms, and RegExp lookbehind assertions
+// (ES2018) — both platform built-ins on Node >= 22 (package.json `engines.node`:
+// ">=22"). Unicode: `a` U+0061 + U+030A = `å` U+00E5, + U+0308 = `ä` U+00E4;
+// `o` U+006F + U+0308 = `ö` U+00F6 (and the U+00C5/U+00C4/U+00D6 upper-case
+// pairs), which is the canonical decomposition NFD produces and NFC undoes.
+const STRIPPED_COMBINING_MARKS = /[̀-̇̉̋-ͯ]|(?<![aAoO])[̈̊]/gu;
+
+// Fold one side of the free-text (`q`) comparison (issue #1406).
+//
+// Shared by the asset matcher (matchesQuery) and the collection matcher
+// (matchesCollectionQuery) and applied to BOTH the stored string and the query,
+// so the two surfaces cannot drift and `cafe` finds `Café` the same way on each.
+//
+// Three steps, in this order:
+//   1. NFD — decompose every precomposed letter into base + combining marks, so
+//      one rule can see the accent regardless of how the input was composed
+//      (criterion 5: a query and a title differing only in NFC vs NFD match).
+//   2. Strip the combining marks, EXCEPT the ring above / diaeresis sitting on
+//      `a`/`o` — `å ä ö` are letters of their own in Swedish, not accented `a`
+//      and `o` (criterion 2: `o` must not find `ö`, `a` must not find `å`/`ä`).
+//   3. NFC — recompose. This is load-bearing, not cosmetic: without it a kept
+//      `ö` stays the two code points `o` + U+0308, and a substring search for
+//      `o` would find the `o` inside it, which is exactly the rule step 2 set
+//      out to protect.
+// Then lower-case, which is the case-insensitivity this comparison already had
+// before this change.
+//
+// An all-ASCII string is returned unchanged apart from the lower-casing: ASCII
+// carries no combining marks and is unaffected by either normalisation form, so
+// an all-ASCII query keeps answering exactly the set it answered before
+// (criterion 4).
+export function foldForSearch(value: string): string {
+  return value.normalize('NFD').replace(STRIPPED_COMBINING_MARKS, '').normalize('NFC').toLowerCase();
+}
+
+// Does the folded `haystack` contain the folded `needle` (issue #1406)? The one
+// place the free-text substring rule lives, so asset and collection matching
+// stay in lockstep by construction. `undefined` (an absent description) never
+// matches, which is the `?? false` the two call sites had before.
+export function foldedIncludes(haystack: string | undefined, needle: string): boolean {
+  return haystack === undefined ? false : foldForSearch(haystack).includes(needle);
+}
+
 // Match a collection against the shared SearchQuery (issue #561), mirroring
 // matchesQuery() for assets so collection and asset search rules stay in
 // lockstep:
-//   - `q` matches case-insensitively over the collection name and description.
+//   - `q` matches case-insensitively, and accent-insensitively except for
+//     `å ä ö` (issue #1406), over the collection name and description.
 //   - `tags` requires ALL requested tags (AND semantics), like assets.
 //   - `metadata.<key>=<value>` matches against the open `custom` bag (issue #559
 //     ADR-005 typed-core + open-`custom`), the collection analogue of the asset
@@ -310,9 +367,12 @@ export function matchesCollectionQuery(collection: Collection, query: SearchQuer
     return false;
   }
   if (query.q) {
-    const q = query.q.toLowerCase();
-    const inName = collection.name.toLowerCase().includes(q);
-    const inDescription = collection.description?.toLowerCase().includes(q) ?? false;
+    // Accent-folded on both sides (issue #1406), via the SAME helper the asset
+    // matcher uses, so a collection answers a free-text term on identical terms
+    // to an asset.
+    const q = foldForSearch(query.q);
+    const inName = foldedIncludes(collection.name, q);
+    const inDescription = foldedIncludes(collection.description, q);
     if (!inName && !inDescription) {
       return false;
     }
@@ -585,9 +645,13 @@ export function matchesQuery(asset: Asset, query: SearchQuery): boolean {
     return false;
   }
   if (query.q) {
-    const q = query.q.toLowerCase();
-    const inName = asset.name.toLowerCase().includes(q);
-    const inDescription = asset.description?.toLowerCase().includes(q) ?? false;
+    // Accent-folded on both sides (issue #1406): `cafe` finds `Café`, `muller`
+    // finds `Müller`, while `å ä ö` stay letters of their own so `o` never finds
+    // `ö`. The fold is applied to the stored name AND description and to the
+    // query, through the same helper matchesCollectionQuery uses.
+    const q = foldForSearch(query.q);
+    const inName = foldedIncludes(asset.name, q);
+    const inDescription = foldedIncludes(asset.description, q);
     // A `q` that IS a complete Media ID also matches the asset carrying it
     // (issue #1368), so `?q=A7KD-000001` — in any case, hyphen optional —
     // answers with that asset. Exact equality only: the substring tier above
