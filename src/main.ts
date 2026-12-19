@@ -135,6 +135,11 @@ import { sceneUrlTtlSeconds } from './pipeline/scene-detector.js';
 import type { SceneDetector } from './pipeline/scene-detector.js';
 import type { SceneDetectObjectStore } from './services/workspace-stack.js';
 import { makeOscThumbnailExtractor } from './pipeline/osc-thumbnail.js';
+import {
+  makeOscWaveformStep,
+  configuredWaveformPollBudgetMs,
+  type WaveformStepRunner
+} from './pipeline/osc-waveform.js';
 import type { FrameExtractor } from './pipeline/thumbnail.js';
 import { makeOscRewrapRunner } from './pipeline/osc-rewrap.js';
 import type { RewrapRunner } from './pipeline/rewrap.js';
@@ -1015,6 +1020,36 @@ const thumbnailExtractor = storageAvailable
           s3AccessKey: s3.accessKey,
           s3SecretKey: s3.secretKey,
           s3Bucket: s3.bucket
+        })
+    )
+  : undefined;
+
+// Waveform payloads per probed audio stream (issue #1387). One ephemeral
+// eyevinn-ffmpeg-s3 decode per audio stream, writing mono s16le PCM to
+// `s3://bucket/key` with the native S3 writer — so, like the thumbnail / re-wrap
+// / clip runners, it is a FACTORY that the route builds with the workspace's
+// object-store credentials at request time.
+//
+// OFF BY DEFAULT TWICE OVER. This factory existing only means the step CAN run:
+// `generateWaveforms` returns an empty index unless `WAVEFORM_ENABLED` is
+// exactly `true`, so no presigned URL is minted and no job is created on a
+// default deployment. `WAVEFORM_POLL_BUDGET_SECONDS` / `WAVEFORM_URL_TTL_SECONDS`
+// are runner-tuning knobs, not activation switches (ADR-027 D8.2), and the
+// runner clamps the former to 5/6 of the latter.
+const waveformStep = storageAvailable
+  ? runnerFactory(
+      (s3): WaveformStepRunner =>
+        makeOscWaveformStep({
+          context: oscContext,
+          createJob,
+          getJob,
+          getLogsForInstance,
+          removeJob,
+          s3Endpoint: s3.endpoint,
+          s3AccessKey: s3.accessKey,
+          s3SecretKey: s3.secretKey,
+          s3Bucket: s3.bucket,
+          pollBudgetMs: configuredWaveformPollBudgetMs()
         })
     )
   : undefined;
@@ -3037,6 +3072,9 @@ const assetRouterOptions: Parameters<typeof assetsRouter>[1] & { prefix: string 
   sourceBucket,
   outputBucket,
   thumbnailExtractor,
+  // Waveform step (issue #1387) — flagged off by default inside the
+  // orchestrator; see the factory above.
+  waveformStep,
   rewrapRunner,
   clipRunner,
   packaging,

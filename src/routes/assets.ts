@@ -189,6 +189,11 @@ import {
   type SceneDetector
 } from '../pipeline/scene-detector.js';
 import {
+  generateWaveforms,
+  type GenerateWaveformsDeps
+} from '../pipeline/waveform.js';
+import type { WaveformStepRunner } from '../pipeline/osc-waveform.js';
+import {
   BUILT_IN_PIPELINES,
   PIPELINE_NAMES,
   type PipelineStepName
@@ -1937,6 +1942,16 @@ type AssetsRouterOptions = {
   // Defaults to the real fire-and-forget detector.
   detectScenes?: typeof detectScenes;
   sceneDetectDeps?: Partial<DetectScenesDeps>;
+  // Waveform step (issue #1387). A TAGGED runner factory, like
+  // `thumbnailExtractor`, so the per-stack object-store credentials the
+  // ffmpeg-s3 job body needs are supplied at request time. OFF BY DEFAULT at two
+  // independent levels: absent here (no OSC context / no storage) => the step is
+  // never dispatched, and present but `WAVEFORM_ENABLED !== 'true'` => the
+  // orchestrator returns an empty index without minting a URL or creating a job.
+  waveformStep?: RunnerOption<WaveformStepRunner>;
+  // Injectable orchestrator runner + extra deps (tests stub the step/TTL/clock).
+  generateWaveforms?: typeof generateWaveforms;
+  waveformDeps?: Partial<GenerateWaveformsDeps>;
   // Encore transcode client (issue #8). When absent, POST /:id/transcode
   // responds 501 (Encore not configured on this deployment).
   encore?: EncoreClient;
@@ -3211,16 +3226,25 @@ export const assetsRouter: FastifyPluginAsync<AssetsRouterOptions> = async (fast
   // extractor re-enters it so a detached extraction resolves the right stack's
   // repositories even once the ambient request context is gone. Omit it and the
   // extractor keeps today's behaviour (ambient context, else first-listed stack).
+  //
+  // `request` is only needed for the OPTIONAL waveform step (issue #1387), whose
+  // runner factory is built from `request.connections` — request-scoped state
+  // captured synchronously here, exactly as `triggerThumbnail` does, so it stays
+  // correct for a non-default `x-stack-name` even when the extraction itself
+  // settles in a detached continuation. Omit it and the waveform step simply
+  // does not run; extraction is unchanged.
   function triggerExtraction(
     assetId: string,
     objectKey: string,
     externalSource?: ExternalProbeSource,
     storage?: WorkspaceStorage,
-    stackName?: string
+    stackName?: string,
+    request?: import('fastify').FastifyRequest
   ): boolean {
     if (!opts.probe || !storageFor) {
       return false;
     }
+    const extractStorage = storage ?? storageFor();
     void extractRunner(
       {
         assetId,
@@ -3230,13 +3254,59 @@ export const assetsRouter: FastifyPluginAsync<AssetsRouterOptions> = async (fast
       },
       {
         assets: repo,
-        storage: storage ?? storageFor(),
+        storage: extractStorage,
         probe: opts.probe,
         stackLog: app.log,
+        ...(request ? waveformHook(extractStorage, request) : {}),
         ...opts.extractDeps
       }
     );
     return true;
+  }
+
+  // The waveform hook handed to the extractor (issue #1387): dispatched detached
+  // after a SUCCESSFUL probe, with the storage handle the extraction itself used
+  // (so the payloads land on the same stack as the source bytes).
+  //
+  // Returns `{}` — no hook at all — when the step is not configured for this
+  // deployment, or when the stack this request resolved has no object-store
+  // credentials to build the ffmpeg-s3 job body from. An unresolvable factory is
+  // logged and skipped, never thrown: this is a fire-and-forget optional step,
+  // and throwing here would fail the extraction it hangs off.
+  //
+  // The WAVEFORM_ENABLED flag is NOT checked here; `generateWaveforms` checks it
+  // and returns an empty index without minting a URL or creating a job, so the
+  // off path stays in one place.
+  function waveformHook(
+    storage: WorkspaceStorage,
+    request: import('fastify').FastifyRequest
+  ): Pick<ExtractDeps, 'waveform'> {
+    if (!opts.waveformStep) return {};
+    let step: WaveformStepRunner;
+    try {
+      step = resolveRunnerOption(
+        opts.waveformStep,
+        requestRunnerS3Config(request),
+        'waveformStep'
+      );
+    } catch (err) {
+      if (err instanceof RunnerFactoryUnresolvedError) {
+        request.log.error({ err }, 'skipping waveform step: runner factory could not be resolved');
+        return {};
+      }
+      throw err;
+    }
+    const waveformRunner = opts.generateWaveforms ?? generateWaveforms;
+    return {
+      waveform: (params) => {
+        void waveformRunner(params, {
+          storage,
+          run: step,
+          logger: { warn: (...a: unknown[]) => request.log.warn({ waveform: a }, 'waveform step') },
+          ...opts.waveformDeps
+        });
+      }
+    };
   }
 
   // Synchronous re-drive of technical metadata extraction (issue #281). Unlike
@@ -3248,21 +3318,34 @@ export const assetsRouter: FastifyPluginAsync<AssetsRouterOptions> = async (fast
   // extractor never throws (it records failures on the asset), so callers read
   // back the asset to learn whether recovery succeeded. Assumes probe + storage
   // are configured (the route checks this before calling).
+  //
+  // `request` carries the SAME optional waveform step as `triggerExtraction`
+  // (issue #1387, PR #1410 review finding A). The re-drive is a re-probe, so it
+  // must refresh `waveform/<assetId>/index.json` too — otherwise a recovered
+  // asset gets fresh `technicalMetadata` while the stored index keeps the
+  // previous probe's tuple and its orphan payloads are never reconciled, which
+  // is exactly the invariant osc-waveform.ts / waveform.ts claim is structural.
+  // The storage handle is hoisted into a local and shared with the hook so the
+  // payloads land on the same stack as the probed source bytes. Omit `request`
+  // and the waveform step simply does not run; extraction is unchanged.
   async function runExtractionSync(
     assetId: string,
     objectKey: string,
-    stackName?: string
+    stackName?: string,
+    request?: import('fastify').FastifyRequest
   ): Promise<void> {
     if (!opts.probe || !storageFor) {
       return;
     }
+    const extractStorage = storageFor();
     await extractRunner(
       { assetId, objectKey, ...(stackName ? { stackName } : {}) },
       {
         assets: repo,
-        storage: storageFor(),
+        storage: extractStorage,
         probe: opts.probe,
         stackLog: app.log,
+        ...(request ? waveformHook(extractStorage, request) : {}),
         ...opts.extractDeps
       }
     );
@@ -4234,7 +4317,7 @@ export const assetsRouter: FastifyPluginAsync<AssetsRouterOptions> = async (fast
         if (step.name === 'extract-metadata') {
           // asset.stackName (issue #1097): the detached probe re-enters the
           // stack the asset actually lives on.
-          triggerExtraction(asset.id, sourceObjectKey, undefined, undefined, asset.stackName);
+          triggerExtraction(asset.id, sourceObjectKey, undefined, undefined, asset.stackName, request);
           stepsCopy[i] = { ...step, status: 'done', startedAt: now(), completedAt: now() };
           logSettledStep(step.name, 'done');
           continue;
@@ -4799,7 +4882,7 @@ export const assetsRouter: FastifyPluginAsync<AssetsRouterOptions> = async (fast
         // Fire-and-forget probe against the external source (job reads in place).
         // Carries the job's persisted stack (issue #1097) so the detached probe's
         // asset write resolves this stack and not the first-listed one.
-        triggerExtraction(extAsset.id, extObjectKey, source, undefined, extJob.stackName);
+        triggerExtraction(extAsset.id, extObjectKey, source, undefined, extJob.stackName, request);
         return reply.code(202).send({ assetId: extAsset.id, jobId: extJob.id });
       }
 
@@ -4959,7 +5042,7 @@ export const assetsRouter: FastifyPluginAsync<AssetsRouterOptions> = async (fast
           runWithPersistedStack(job.stackName, async () => {
             const settled = await repo.get(asset.id);
             if (settled?.status === 'processing') {
-              triggerExtraction(asset.id, objectKey, undefined, pullStorage, job.stackName);
+              triggerExtraction(asset.id, objectKey, undefined, pullStorage, job.stackName, request);
               // Same `pullStorage` handle, for the same reason (issue #1051
               // review): this runs AFTER the request's work has settled, so
               // `storageFor()` can have aged past the resolver TTL and would throw
@@ -6610,14 +6693,14 @@ export const assetsRouter: FastifyPluginAsync<AssetsRouterOptions> = async (fast
       // the asset recovered to `ready`.
       const wedged = asset.status === 'processing' && asset.technicalMetadataError !== undefined;
       if (wedged) {
-        await runExtractionSync(asset.id, source.objectKey, asset.stackName);
+        await runExtractionSync(asset.id, source.objectKey, asset.stackName, request);
         const settled = await repo.get(asset.id);
         return reply.code(200).send({
           assetId: asset.id,
           status: settled?.status ?? asset.status
         });
       }
-      triggerExtraction(asset.id, source.objectKey, undefined, undefined, asset.stackName);
+      triggerExtraction(asset.id, source.objectKey, undefined, undefined, asset.stackName, request);
       return reply.code(202).send({ assetId: asset.id, status: 'extracting' });
     }
   );
