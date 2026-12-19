@@ -82,7 +82,15 @@ export function isActiveJobStatus(status: JobStatus): boolean {
 // nothing for work that really ran. Adding the value here is additive — no
 // existing job changes type, and the value flows into the API response contract
 // through `z.enum(JOB_TYPES)` (src/routes/jobs.ts jobSchema.type).
-export const JOB_TYPES = ['ingest-url', 'transcode', 'package'] as const;
+//
+// `strip` (issue #1391) is the timeline strip job: one decode pass of the source
+// that extracts the union of every density tier's frames and tiles them into
+// sprite sheets (src/pipeline/strip-job.ts). It is added for the same reason
+// `package` was — the work really runs and needs an observable record — and it
+// is the job whose `sourceDecodePasses` below is the point of #1385 acceptance
+// criterion 1. Additive: no existing job changes type, and the value only
+// reaches the wire for deployments that enable `STRIP_JOBS_ENABLED`.
+export const JOB_TYPES = ['ingest-url', 'transcode', 'package', 'strip'] as const;
 export type JobType = (typeof JOB_TYPES)[number];
 
 // A Job is the unit of observability for any async pipeline. The shape is a
@@ -136,6 +144,22 @@ export type Job = {
   // re-deriving the path. The ACTUAL, job-nested location reported by the
   // packager is persisted separately on the asset (`packagedOutput`).
   outputPrefix?: string;
+  // --- Strip-job fields (issue #1391) ---
+  // How many times this job decoded the asset's SOURCE object. 1 for a strip job
+  // that reached its decode pass, whatever the ladder's tier and sheet count:
+  // the union of every tier's frames comes out of ONE pass (the tiers nest, so
+  // tier 0's frame list is the union — src/pipeline/strip-ladder.ts
+  // stripSourceFrames), and the per-sheet tiling jobs read the intermediate
+  // frame pack that pass wrote, not the source. This is the field #1385
+  // acceptance criterion 1 is read from ("the job record shows one decode, not
+  // one per batch"), so it deliberately counts SOURCE decodes only and is
+  // written once, as soon as the pass returns — a later tiling failure does not
+  // change the fact that the source was decoded exactly once. It is a
+  // MEASUREMENT, so it is only ever 1 when a decode pass was actually dispatched
+  // to the extraction service: a strip job that failed before that (no tiles to
+  // extract, a credential or create-job failure) records `0`, never 1. Undefined
+  // on every other job type.
+  sourceDecodePasses?: number;
   // --- Durable encode-attempt capture (ADR-012, #380) ---
   // Count of Encore dispatches for this transcode job; 1 on the first dispatch,
   // incremented on each transport-class re-dispatch. Distinct from `attempts`
@@ -291,6 +315,10 @@ export type UpdateJobInput = {
   // record exists, from the enqueue path.
   packagingId?: string;
   outputPrefix?: string;
+  // Strip-job source-decode count (issue #1391). Patched right after the single
+  // decode pass returns — i.e. before the tiling jobs run — so the
+  // one-decode fact is durable even if the run fails later.
+  sourceDecodePasses?: number;
   // Durable encode-attempt fields (ADR-012, #380). Normally written via the
   // dedicated appendEncodeAttempt() path, but exposed here so a full record can
   // be patched (and so applyJobPatch carries them through unchanged).
@@ -464,6 +492,8 @@ export function applyJobPatch(existing: IngestJob, patch: UpdateJobInput, now: s
   if (patch.renditionAssetIds !== undefined) next.renditionAssetIds = patch.renditionAssetIds;
   if (patch.packagingId !== undefined) next.packagingId = patch.packagingId;
   if (patch.outputPrefix !== undefined) next.outputPrefix = patch.outputPrefix;
+  // #1391: strip-job source-decode count.
+  if (patch.sourceDecodePasses !== undefined) next.sourceDecodePasses = patch.sourceDecodePasses;
   if (patch.encodeAttempts !== undefined) next.encodeAttempts = patch.encodeAttempts;
   if (patch.encodeAttemptLog !== undefined) next.encodeAttemptLog = patch.encodeAttemptLog;
   if (patch.interrupted !== undefined) next.interrupted = patch.interrupted;
