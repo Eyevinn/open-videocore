@@ -166,9 +166,17 @@ function buildSelector(query: SearchQuery): Record<string, unknown> {
   // tag / mimeType query (and any query combined with one). Instead we fetch the
   // workspace-partitioned asset set and let the shared in-process `matchesQuery`
   // filter on the RECONSTRUCTED Asset (fromDoc -> fromAssetDocument reads the
-  // `descriptive` namespace), which is exactly how couch-asset-repo.search()
-  // already resolves name/description — keeping the two search endpoints in
-  // lockstep and the projection replayable from asset state alone.
+  // `descriptive` namespace), the same reconstructed shape
+  // couch-asset-repo.search() filters on — which keeps the projection
+  // replayable from asset state alone.
+  //
+  // The two endpoints are NOT in lockstep on the free-text rule itself (issue
+  // #1406): `matchesQuery` folds accents through search-repo.ts foldForSearch
+  // (all combining marks except the ring/diaeresis spelling `å ä ö`), while
+  // couch-asset-repo.search() — the deprecated `GET /api/v1/assets/search`
+  // alias — still does a plain lower-cased substring match over the raw stored
+  // strings. They agree for an all-ASCII query (test/search-parity.test.ts);
+  // for an accented one only the canonical endpoint matches accent-insensitively.
   // TAMS address lookup (issue #168, epic #116). The persisted document carries
   // the machine-derived addressing under the four-namespace `structural.tams`
   // block (asset-document.ts: structural.tams.flowIds[] / .timerange). Push both

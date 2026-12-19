@@ -3566,7 +3566,7 @@
         "tags": [
           "search"
         ],
-        "description": "Deprecated free-text alias. Use the canonical `GET /api/v1/search/?q=<term>` endpoint instead, which serves the same free-text results plus tag, mimeType, metadata, and TAMS filters with `total`/`page` pagination. This alias only accepts `q` and returns `{ items }`; it is retained for backward compatibility and will be removed in a future major version.",
+        "description": "Deprecated free-text alias. Use the canonical `GET /api/v1/search/?q=<term>` endpoint instead, which answers the same asset set for an all-ASCII query and adds tag, mimeType, metadata, and TAMS filters with `total`/`page` pagination. The two differ on accents: the canonical endpoint ignores them (`cafe` finds `Caf\u00e9`, except for `\u00e5 \u00e4 \u00f6` \u2014 issue #1406), while this alias matches the stored text literally and is case-insensitive only. This alias accepts just `q` and returns `{ items }`; it is retained for backward compatibility and will be removed in a future major version.",
         "parameters": [
           {
             "schema": {
@@ -3576,7 +3576,7 @@
             "in": "query",
             "name": "q",
             "required": true,
-            "description": "Case-insensitive free-text query matched against the asset title (the canonical `name` field, persisted at `descriptive.title`) and description \u2014 regardless of whether the client set the title through the ingest `title` field or the legacy `name` alias (issue #347)."
+            "description": "Case-insensitive free-text query matched against the asset title (the canonical `name` field, persisted at `descriptive.title`) and description \u2014 regardless of whether the client set the title through the ingest `title` field or the legacy `name` alias (issue #347). Accents must be typed as stored: this alias is NOT accent-insensitive, so `cafe` does not match `Caf\u00e9` here. Use `GET /api/v1/search/?q=` for accent-insensitive matching (issue #1406)."
           }
         ],
         "deprecated": true,
@@ -24864,7 +24864,7 @@
             "in": "query",
             "name": "q",
             "required": false,
-            "description": "Case-insensitive free-text query matched against the asset title (the canonical `name` field, persisted at `descriptive.title`) and description. Matches title whether the client set it through the ingest `title` field or the legacy `name` alias (issue #347). A term that is a COMPLETE Media ID (`A7KD-000001`, in any case, hyphen optional) additionally matches the asset carrying it by exact equality, so pasting a quoted Media ID here finds that asset (ADR-028). A partial Media ID matches nothing: an identifier lookup is exact, never a prefix or substring match."
+            "description": "Case- and accent-insensitive free-text query matched against the asset title (the canonical `name` field, persisted at `descriptive.title`) and description. Matches title whether the client set it through the ingest `title` field or the legacy `name` alias (issue #347). Accents are ignored on both sides of the comparison, so `cafe` finds `Caf\u00e9`, `muller` finds `M\u00fcller` and `ole` finds `Ol\u00e9` (and the reverse: an accented query finds the unaccented title). EXCEPTION: `\u00e5`, `\u00e4` and `\u00f6` are letters of their own, not accented `a`/`o` \u2014 `a` never matches `\u00e5`/`\u00e4` and `o` never matches `\u00f6`, in either direction. Composition does not matter: a query and a title that differ only in Unicode normal form (NFC vs NFD) match (issue #1406). An all-ASCII query over ASCII content answers exactly the set it did before. This applies to the canonical endpoint only; the deprecated `GET /api/v1/assets/search` alias is case-insensitive but NOT accent-insensitive. A term that is a COMPLETE Media ID (`A7KD-000001`, in any case, hyphen optional) additionally matches the asset carrying it by exact equality, so pasting a quoted Media ID here finds that asset (ADR-028). A partial Media ID matches nothing: an identifier lookup is exact, never a prefix or substring match."
           },
           {
             "schema": {

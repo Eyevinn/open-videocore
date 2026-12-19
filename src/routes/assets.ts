@@ -5017,13 +5017,21 @@ export const assetsRouter: FastifyPluginAsync<AssetsRouterOptions> = async (fast
   // TAMS address lookup, pagination) over the wired search projection (#345).
   //
   // This endpoint predates that contract and only ever accepted `q` (a free-text
-  // term matched over name/description via AssetRepository.search). Its match
-  // semantics are IDENTICAL to the canonical endpoint's `q` tier (proven by the
-  // #345 parity regression, test/search-parity.test.ts), so it answers the same
-  // asset set for the same query and never returns silently-empty where the
-  // canonical one would answer. It is retained as a backward-compatible alias and
-  // marked `deprecated` in the OpenAPI spec; callers should migrate to
-  // `GET /api/v1/search/?q=<term>`, which additionally returns `{ total, page }`.
+  // term matched over name/description via AssetRepository.search). For an
+  // ALL-ASCII query its match semantics equal the canonical endpoint's `q` tier
+  // (the #345 parity regression, test/search-parity.test.ts, covers that case),
+  // so it does not return silently-empty where the canonical one would answer.
+  //
+  // They are NOT identical for an accented query. Since issue #1406 the canonical
+  // `q` tier folds accents on both sides (search-repo.ts foldForSearch, except
+  // `å ä ö`), while this alias still resolves `q` through a plain lower-cased
+  // substring match over the raw stored strings (asset-repo.ts search() /
+  // couch-asset-repo.ts search()) — so `cafe` finds `Café` on `GET
+  // /api/v1/search/` but NOT here. That is deliberate: #1406 scoped the change to
+  // the canonical endpoint, and this alias is frozen for backward compatibility.
+  // It is marked `deprecated` in the OpenAPI spec; callers should migrate to
+  // `GET /api/v1/search/?q=<term>`, which additionally returns `{ total, page }`
+  // and is the accent-insensitive one.
   app.get(
     '/search',
     {
@@ -5032,10 +5040,13 @@ export const assetsRouter: FastifyPluginAsync<AssetsRouterOptions> = async (fast
         summary: 'DEPRECATED — use GET /api/v1/search/',
         description:
           'Deprecated free-text alias. Use the canonical `GET /api/v1/search/?q=<term>` ' +
-          'endpoint instead, which serves the same free-text results plus tag, mimeType, ' +
-          'metadata, and TAMS filters with `total`/`page` pagination. This alias only ' +
-          'accepts `q` and returns `{ items }`; it is retained for backward compatibility ' +
-          'and will be removed in a future major version.',
+          'endpoint instead, which answers the same asset set for an all-ASCII query and ' +
+          'adds tag, mimeType, metadata, and TAMS filters with `total`/`page` pagination. ' +
+          'The two differ on accents: the canonical endpoint ignores them (`cafe` finds ' +
+          '`Café`, except for `å ä ö` — issue #1406), while this alias matches the stored ' +
+          'text literally and is case-insensitive only. This alias accepts just `q` and ' +
+          'returns `{ items }`; it is retained for backward compatibility and will be ' +
+          'removed in a future major version.',
         deprecated: true,
         querystring: z.object({
           q: z
@@ -5046,7 +5057,10 @@ export const assetsRouter: FastifyPluginAsync<AssetsRouterOptions> = async (fast
                 'title (the canonical `name` field, persisted at ' +
                 '`descriptive.title`) and description — regardless of whether ' +
                 'the client set the title through the ingest `title` field or ' +
-                'the legacy `name` alias (issue #347).'
+                'the legacy `name` alias (issue #347). Accents must be typed ' +
+                'as stored: this alias is NOT accent-insensitive, so `cafe` ' +
+                'does not match `Café` here. Use `GET /api/v1/search/?q=` for ' +
+                'accent-insensitive matching (issue #1406).'
             )
         }),
         response: { 200: z.object({ items: z.array(assetSchema) }) }
