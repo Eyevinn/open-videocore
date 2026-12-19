@@ -841,11 +841,11 @@ Response 202 (application/json)
 
   Deprecated legacy free-text-only search alias. Use the canonical Search endpoint instead.
 
-  Deprecated free-text alias. Use the canonical GET /api/v1/search/?q=<term> endpoint instead, which serves the same free-text results plus tag, mimeType, metadata, and TAMS filters with total/page pagination. This alias only accepts q and returns { items }; it is retained for backward compatibility and will be removed in a future major version.
+  Deprecated free-text alias. Use the canonical GET /api/v1/search/?q=<term> endpoint instead, which answers the same asset set for an all-ASCII query and adds tag, mimeType, metadata, and TAMS filters with total/page pagination. The two differ on accents: the canonical endpoint ignores them (cafe finds Café, except for å ä ö — issue #1406), while this alias matches the stored text literally and is case-insensitive only. This alias accepts just q and returns { items }; it is retained for backward compatibility and will be removed in a future major version.
 
   Parameters
 Name | In | Type | Required | Description
-q | query | string | required | Case-insensitive free-text query matched against the asset title (the canonical name field, persisted at descriptive.title) and description — regardless of whether the client set the title through the ingest title field or the legacy name alias (issue #347).
+q | query | string | required | Case-insensitive free-text query matched against the asset title (the canonical name field, persisted at descriptive.title) and description — regardless of whether the client set the title through the ingest title field or the legacy name alias (issue #347). Accents must be typed as stored: this alias is NOT accent-insensitive, so cafe does not match Café here. Use GET /api/v1/search/?q= for accent-insensitive matching (issue #1406).
   Response
 Response 200 (application/json)
 {
@@ -3139,7 +3139,7 @@ Search
 
   Parameters
 Name | In | Type | Required | Description
-q | query | string | optional | Case-insensitive free-text query matched against the asset title (the canonical name field, persisted at descriptive.title) and description. Matches title whether the client set it through the ingest title field or the legacy name alias (issue #347). A term that is a COMPLETE Media ID (A7KD-000001, in any case, hyphen optional) additionally matches the asset carrying it by exact equality, so pasting a quoted Media ID here finds that asset (ADR-028). A partial Media ID matches nothing: an identifier lookup is exact, never a prefix or substring match.
+q | query | string | optional | Case- and accent-insensitive free-text query matched against the asset title (the canonical name field, persisted at descriptive.title) and description. Matches title whether the client set it through the ingest title field or the legacy name alias (issue #347). Accents are ignored on both sides of the comparison, so cafe finds Café, muller finds Müller and ole finds Olé (and the reverse: an accented query finds the unaccented title). EXCEPTION: å, ä and ö are letters of their own, not accented a/o — a never matches å/ä and o never matches ö, in either direction. Composition does not matter: a query and a title that differ only in Unicode normal form (NFC vs NFD) match (issue #1406). An all-ASCII query over ASCII content answers exactly the set it did before. This applies to the canonical endpoint only; the deprecated GET /api/v1/assets/search alias is case-insensitive but NOT accent-insensitive. A term that is a COMPLETE Media ID (A7KD-000001, in any case, hyphen optional) additionally matches the asset carrying it by exact equality, so pasting a quoted Media ID here finds that asset (ADR-028). A partial Media ID matches nothing: an identifier lookup is exact, never a prefix or substring match.
 mediaId | query | string | optional | Exact-match Media ID filter (<CODE>-<NUMBER>, e.g. A7KD-000001). Case-insensitive and the hyphen may be omitted; the code half folds the Crockford homoglyphs I/L to 1 and O to 0. Exact equality only — never a partial or prefix match — and applied independently of q. Asset-only: supplying it excludes all collection hits, since a collection is never minted a Media ID. A value that is not a Media ID is rejected with 400 invalid_media_id. For a single-asset lookup prefer GET /api/v1/assets/by-media-id/{mediaId}, which answers 404 when nothing carries it.
 tags | query | string | optional |
 mimeType | query | string | optional | Container-format filter, matched against the probe-extracted technicalMetadata.containerFormat. Accepts either a bare container token (mp4, mov, webm, matroska) or a common media MIME type (video/mp4), which is resolved onto the ffprobe container family it names — so video/mp4 matches an asset stored as mov,mp4,m4a (issue #822). Matching is case-insensitive and per family token. A MIME-shaped value that neither maps to a container family nor names a content type this API accepts on upload can never match any asset, and is rejected with 400 unsupported_mime_type rather than silently returning an empty result set.
@@ -4370,9 +4370,9 @@ One endpoint covers both free text and exact filters, ANDed together and paginat
 Request
 curl "https://<your-instance>/api/v1/search?q=keynote&tags=stage-a&page=1&pageSize=20"
 
-Exact-filter fields: tags, mimeType, metadata.<key>, tamsFlowId, tamsTimerange. Free text (q) matches over name and description. mimeType matches the container format extracted from the media and accepts either a container token (mp4) or a common media MIME type (video/mp4), which is resolved onto the container family it names. Full shape in the Search reference.
+Exact-filter fields: tags, mimeType, metadata.<key>, tamsFlowId, tamsTimerange. Free text (q) matches over name and description, ignoring case and accents — cafe finds Café — except that å, ä and ö are treated as letters of their own, so a never finds &aring;/&auml; and o never finds &ouml;. mimeType matches the container format extracted from the media and accepts either a container token (mp4) or a common media MIME type (video/mp4), which is resolved onto the container family it names. Full shape in the Search reference.
 
-GET /api/v1/assets/search is a deprecated, free-text-only alias kept for backward compatibility — new integrations should use /api/v1/search above.
+GET /api/v1/assets/search is a deprecated, free-text-only alias kept for backward compatibility — new integrations should use /api/v1/search above. The alias also matches accents literally (cafe will not find Café there), which is another reason to migrate.
 
 5. Audio and subtitle tracks
 

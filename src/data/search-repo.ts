@@ -289,6 +289,22 @@ export function collectionTags(collection: Collection): string[] {
 // ">=22"). Unicode: `a` U+0061 + U+030A = `å` U+00E5, + U+0308 = `ä` U+00E4;
 // `o` U+006F + U+0308 = `ö` U+00F6 (and the U+00C5/U+00C4/U+00D6 upper-case
 // pairs), which is the canonical decomposition NFD produces and NFC undoes.
+//
+// KNOWN EDGE (no behaviour change intended): `String.prototype.replace`
+// evaluates each lookbehind against the ORIGINAL subject string, not against the
+// partially-rewritten output (ECMA-262 §22.2.7.2 RegExpBuiltinExec runs on `S`;
+// the replacements are only concatenated afterwards). So in a letter carrying
+// SEVERAL combining marks the lookbehind sees the preceding MARK, not the base
+// letter: in a decomposed `a` + U+0323 (dot below) + U+0308, the U+0308 is
+// preceded by U+0323, `(?<![aAoO])` holds, and the diaeresis is stripped too —
+// the sequence folds to `a` rather than recomposing to `ä`. Canonical ordering
+// (NFD sorts the below-mark before the above-mark) means this is the form such
+// input takes. It only affects multi-mark stacks, which no acceptance criterion
+// of issue #1406 covers (those are about single-accent Latin text and `å ä ö`);
+// a plain `ä`/`å`/`ö`, composed or decomposed, has exactly one mark and still
+// takes the `(?<![aAoO])`-blocked path. Fixing it would mean matching the whole
+// base+marks cluster in one pass instead of marks individually — deliberately
+// not done here.
 const STRIPPED_COMBINING_MARKS = /[̀-̇̉̋-ͯ]|(?<![aAoO])[̈̊]/gu;
 
 // Fold one side of the free-text (`q`) comparison (issue #1406).

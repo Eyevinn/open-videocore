@@ -295,10 +295,22 @@ const searchQuerySchema = z
       .max(512)
       .optional()
       .describe(
-        'Case-insensitive free-text query matched against the asset title ' +
-          '(the canonical `name` field, persisted at `descriptive.title`) and ' +
-          'description. Matches title whether the client set it through the ' +
-          'ingest `title` field or the legacy `name` alias (issue #347). A ' +
+        'Case- and accent-insensitive free-text query matched against the ' +
+          'asset title (the canonical `name` field, persisted at ' +
+          '`descriptive.title`) and description. Matches title whether the ' +
+          'client set it through the ingest `title` field or the legacy ' +
+          '`name` alias (issue #347). Accents are ignored on both sides of the ' +
+          'comparison, so `cafe` finds `Café`, `muller` finds `Müller` and ' +
+          '`ole` finds `Olé` (and the reverse: an accented query finds the ' +
+          'unaccented title). EXCEPTION: `å`, `ä` and `ö` are letters of their ' +
+          'own, not accented `a`/`o` — `a` never matches `å`/`ä` and `o` never ' +
+          'matches `ö`, in either direction. Composition does not matter: a ' +
+          'query and a title that differ only in Unicode normal form (NFC vs ' +
+          'NFD) match (issue #1406). An all-ASCII query over ASCII content ' +
+          'answers exactly the set it did before. This applies to the ' +
+          'canonical endpoint only; the deprecated ' +
+          '`GET /api/v1/assets/search` alias is case-insensitive but NOT ' +
+          'accent-insensitive. A ' +
           'term that is a COMPLETE Media ID (`A7KD-000001`, in any case, hyphen ' +
           'optional) additionally matches the asset carrying it by exact ' +
           'equality, so pasting a quoted Media ID here finds that asset ' +
