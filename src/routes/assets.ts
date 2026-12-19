@@ -3318,21 +3318,34 @@ export const assetsRouter: FastifyPluginAsync<AssetsRouterOptions> = async (fast
   // extractor never throws (it records failures on the asset), so callers read
   // back the asset to learn whether recovery succeeded. Assumes probe + storage
   // are configured (the route checks this before calling).
+  //
+  // `request` carries the SAME optional waveform step as `triggerExtraction`
+  // (issue #1387, PR #1410 review finding A). The re-drive is a re-probe, so it
+  // must refresh `waveform/<assetId>/index.json` too — otherwise a recovered
+  // asset gets fresh `technicalMetadata` while the stored index keeps the
+  // previous probe's tuple and its orphan payloads are never reconciled, which
+  // is exactly the invariant osc-waveform.ts / waveform.ts claim is structural.
+  // The storage handle is hoisted into a local and shared with the hook so the
+  // payloads land on the same stack as the probed source bytes. Omit `request`
+  // and the waveform step simply does not run; extraction is unchanged.
   async function runExtractionSync(
     assetId: string,
     objectKey: string,
-    stackName?: string
+    stackName?: string,
+    request?: import('fastify').FastifyRequest
   ): Promise<void> {
     if (!opts.probe || !storageFor) {
       return;
     }
+    const extractStorage = storageFor();
     await extractRunner(
       { assetId, objectKey, ...(stackName ? { stackName } : {}) },
       {
         assets: repo,
-        storage: storageFor(),
+        storage: extractStorage,
         probe: opts.probe,
         stackLog: app.log,
+        ...(request ? waveformHook(extractStorage, request) : {}),
         ...opts.extractDeps
       }
     );
@@ -6666,7 +6679,7 @@ export const assetsRouter: FastifyPluginAsync<AssetsRouterOptions> = async (fast
       // the asset recovered to `ready`.
       const wedged = asset.status === 'processing' && asset.technicalMetadataError !== undefined;
       if (wedged) {
-        await runExtractionSync(asset.id, source.objectKey, asset.stackName);
+        await runExtractionSync(asset.id, source.objectKey, asset.stackName, request);
         const settled = await repo.get(asset.id);
         return reply.code(200).send({
           assetId: asset.id,

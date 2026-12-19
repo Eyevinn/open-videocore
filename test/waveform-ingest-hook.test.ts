@@ -15,6 +15,8 @@
 //     `channel_layout`): `FfprobeStream`, same file.
 
 import { describe, it, expect, vi } from 'vitest';
+import Fastify from 'fastify';
+import { serializerCompiler, validatorCompiler } from 'fastify-type-provider-zod';
 import {
   extractTechnicalMetadata,
   type FfprobeResult,
@@ -23,6 +25,11 @@ import {
 } from '../src/pipeline/metadata-extractor.js';
 import type { AssetRepository } from '../src/data/asset-repo.js';
 import type { WorkspaceStorage } from '../src/data/storage.js';
+import { registerAuth } from '../src/auth/middleware.js';
+import { assetsRouter } from '../src/routes/assets.js';
+import { InMemoryAssetRepository } from '../src/data/asset-repo.js';
+import type { GenerateWaveformsParams, generateWaveforms } from '../src/pipeline/waveform.js';
+import type { WaveformStepRunner } from '../src/pipeline/osc-waveform.js';
 
 function probeResult(streams: FfprobeResult['streams']): FfprobeResult {
   return { streams, format: { format_name: 'mov,mp4', duration: '10' } };
@@ -124,5 +131,88 @@ describe('metadata extraction dispatches the waveform step', () => {
       ])
     );
     expect(updates[0]).toMatchObject({ status: 'ready' });
+  });
+});
+
+// The WEDGED RE-DRIVE branch of POST /:id/extract-metadata (PR #1410 review
+// finding A). That branch calls `runExtractionSync`, a sibling of
+// `triggerExtraction`; if only the latter splices in the waveform hook, a
+// recovered asset gets fresh `technicalMetadata` while
+// `waveform/<assetId>/index.json` keeps the previous probe's tuple. This case
+// drives the branch through the route so the "every re-probe path refreshes the
+// index" claim in osc-waveform.ts / waveform.ts is enforced, not just asserted.
+//
+// CONTRACT GROUNDING (CLAUDE.md rule 7), read on this branch:
+//   - route options `waveformStep: RunnerOption<WaveformStepRunner>` and
+//     `generateWaveforms: typeof generateWaveforms` (src/routes/assets.ts
+//     AssetsRouterOptions) — a PLAIN runner is a valid RunnerOption arm
+//     (src/pipeline/runner-option.ts `RunnerOption` / `isRunnerFactory`), so no
+//     s3Config is needed here.
+//   - `GenerateWaveformsParams` = { assetId, objectKey, technical, rawFrameRate?,
+//     channelLayouts? } (src/pipeline/waveform.ts:69-79).
+//   - wedged state + harness shape: test/redrive-extract-metadata.test.ts
+//     (issue #281) — `processing` + `technicalMetadataError` set.
+describe('the wedged re-drive branch also refreshes the waveform index', () => {
+  it('dispatches the waveform step from POST /:id/extract-metadata re-drive', async () => {
+    const seen: GenerateWaveformsParams[] = [];
+    const app = Fastify();
+    app.setValidatorCompiler(validatorCompiler);
+    app.setSerializerCompiler(serializerCompiler);
+    registerAuth(app);
+    const repo = new InMemoryAssetRepository();
+    const probe: ProbeRunner = (async () =>
+      probeResult([
+        { index: 0, codec_type: 'video', codec_name: 'h264', r_frame_rate: '30000/1001' },
+        {
+          index: 1,
+          codec_type: 'audio',
+          codec_name: 'aac',
+          channels: 2,
+          sample_rate: '48000',
+          channel_layout: 'stereo'
+        }
+      ])) as unknown as ProbeRunner;
+    const fakeGenerate = (async (params: GenerateWaveformsParams) => {
+      seen.push(params);
+      return { assetId: params.assetId, streams: [] };
+    }) as unknown as typeof generateWaveforms;
+
+    await app.register(assetsRouter, {
+      prefix: '/api/v1/assets',
+      repository: repo,
+      storageFor: () => storage,
+      probe,
+      // A plain runner (not a factory): never invoked here because
+      // generateWaveforms is stubbed, but its presence is what makes the route
+      // wire the hook at all.
+      waveformStep: (vi.fn() as unknown) as WaveformStepRunner,
+      generateWaveforms: fakeGenerate
+    });
+    await app.ready();
+
+    const asset = await repo.create({ name: 'clip', objectKey: 'sources/clip.mp4' });
+    await repo.update(asset.id, { status: 'processing' });
+    await repo.update(asset.id, { technicalMetadataError: 'update conflict during extraction' });
+
+    const res = await app.inject({
+      method: 'POST',
+      url: `/api/v1/assets/${asset.id}/extract-metadata`,
+      headers: { authorization: 'Bearer token-a' }
+    });
+
+    // The synchronous re-drive branch, not the 202 fire-and-forget one.
+    expect(res.statusCode).toBe(200);
+    expect(res.json()).toEqual({ assetId: asset.id, status: 'ready' });
+
+    // ...and it re-ran the waveform step against the FRESHLY probed tuple.
+    expect(seen).toHaveLength(1);
+    expect(seen[0]!.assetId).toBe(asset.id);
+    expect(seen[0]!.objectKey).toBe('sources/clip.mp4');
+    expect(seen[0]!.rawFrameRate).toBe('30000/1001');
+    expect(seen[0]!.technical?.audioTracks).toEqual([
+      { index: 1, codec: 'aac', channels: 2, sampleRateHz: 48000 }
+    ]);
+
+    await app.close();
   });
 });
