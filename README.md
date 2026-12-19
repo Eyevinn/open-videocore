@@ -7,13 +7,13 @@
 
 Run this service in the cloud with a single click.
 
-[![Badge OSC](https://img.shields.io/badge/Try%20it%20out!-1E3A8A?style=for-the-badge&logo=data:image/svg+xml;base64,PHN2ZyB3aWR0aD0iMjQiIGhlaWdodD0iMjQiIHZpZXdCb3g9IjAgMCAyNCAyNCIgZmlsbD0ibm9uZSIgeG1sbnM9Imh0dHA6Ly93d3cudzMub3JnLzIwMDAvc3ZnIj4KPGNpcmNsZSBjeD0iMTIiIGN5PSIxMiIgcj0iMTIiIGZpbGw9InVybCgjcGFpbnQwX2xpbmVhcl8yODIxXzMxNjcyKSIvPgo8Y2lyY2xlIGN4PSIxMiIgY3k9IjEyIiByPSI3IiBzdHJva2U9ImJsYWNrIiBzdHJva2Utd2lkdGg9IjIiLz4KPGRlZnM+CjxsaW5lYXJHcmFkaWVudCBpZD0icGFpbnQwX2xpbmVhcl8yODIxXzMxNjcyIiB4MT0iMTIiIHkxPSIwIiB4Mj0iMTIiIHkyPSIyNCIgZ3JhZGllbnRVbml0cz0idXNlclNwYWNlT25Vc2UiPgo8c3RvcCBzdG9wLWNvbG9yPSIjQzE4M0ZGIi8+CjxzdG9wIG9mZnNldD0iMSIgc3RvcC1jb2xvcj0iIzREQzlGRiIvPgo8L2xpbmVhckdyYWRpZW50Pgo8L2RlZnM+Cjwvc3ZnPgo=)](https://app.osaas.io/browse/eyevinn-open-videocore)
+[![Badge OSC](https://img.shields.io/badge/Try%20it%20out!-1E3A8A?style=for-the-badge&logo=data:image/svg+xml;base64,PHN2ZyB3aWR0aD0iMjQiIGhlaWdodD0iMjQiIHZpZXdCb3g9IjAgMCAyNCAyNCIgZmlsbD0ibm9uZSIgeG1sbnM9Imh0dHA6Ly93d3cudzMub3JnLzIwMDAvc3ZnIj4KPGNpcmNsZSBjeD0iMTIiIGN5PSIxMiIgcj0iMTIiIGZpbGw9InVybCgjcGFpbnQwX2xpbmVhcl8yODIxXzMxNjcyKSIvPgo8Y2lyY2xlIGN4PSIxMiIgY3k9IjEyIiByPSI3IiBzdHJva2U9ImJsYWNrIiBzdHJva2Utd2lkdGg9IjIiLz4KPGRlZnM+CjxsaW5lYXJHcmFkaWVudCBpZD0icGFpbnQwX2xpbmVhcl8yODIxXzMxNjcyIiB4MT0iMTIiIHkxPSIwIiB4Mj0iMTIiIHkyPSIyNCIgZ3JhZGllbnRVbml0cz0idXNlclNwYWNlT25Vc2UiPgo8c3RvcCBzdG9wLWNvbG9yPSIjQzE4M0ZGIi8+CjxzdG9wIG9mZnNldD0iMSIgc3RvcC1jb2xvcj0iIzREQzlGRiIvPgo8L2xpbmVhckdyYWRpZW50Pgo8L2RlZnM+Cjwvc3ZnPgo=)](https://www.liivo.ai/service/eyevinn-open-videocore.html)
 
 </div>
 
 ---
 
-Headless, API-first media asset management (MAM) middleware that runs entirely on [Open Source Cloud](https://www.osaas.io). A single API call provisions the full backing infrastructure — object storage, document store, transcoder, packager, and queue — and the middleware routes each workspace's requests to its own stack.
+Headless, API-first media asset management (MAM) middleware that runs entirely on [Open Source Cloud](https://www.liivo.ai/). A single API call provisions the full backing infrastructure — object storage, document store, transcoder, packager, and queue — and the middleware routes each workspace's requests to its own stack.
 
 📖 **[Documentation](https://videocore.pages.osaas.io/)** — guides, data model, and full API reference.
 
@@ -39,7 +39,7 @@ Headless, API-first media asset management (MAM) middleware that runs entirely o
 
 ## Requirements
 
-- An [Open Source Cloud](https://www.osaas.io) account and a Personal Access Token
+- An [Open Source Cloud](https://www.liivo.ai/) account and a Personal Access Token
 - Node.js 20 or later (for local development)
 
 ## Security and deployment
@@ -81,10 +81,10 @@ The easiest way to get Open Videocore running is through an AI agent connected t
 For Claude Code or Claude Desktop:
 
 ```bash
-claude mcp add --transport http osc https://mcp.osaas.io/mcp
+claude mcp add --transport http osc https://my.liivo.ai/mcp
 ```
 
-For Cursor, VS Code, or other MCP-compatible tools, add `https://mcp.osaas.io/mcp` as an MCP server with your OSC Personal Access Token (from [app.osaas.io/settings](https://app.osaas.io/settings)) as the Bearer token. Full setup guides at [osaas.io/mcp](https://www.osaas.io/mcp).
+For Cursor, VS Code, or other MCP-compatible tools, add `https://my.liivo.ai/mcp` as an MCP server with your OSC Personal Access Token (from [https://www.liivo.ai/connect.html](https://www.liivo.ai/connect.html)) as the Bearer token. Full setup guides at [osaas.io/mcp](https://www.liivo.ai/connect.html).
 
 ### 2. Set up a parameter store
 
@@ -162,7 +162,7 @@ Seeds the profile store from the default Encore test profiles. The ops dashboard
 
 | Variable | Required | Description |
 |---|---|---|
-| `OSC_ACCESS_TOKEN` | **Yes** | Personal Access Token from [app.osaas.io/settings](https://app.osaas.io/settings). Injected automatically at deploy time on OSC. |
+| `OSC_ACCESS_TOKEN` | **Yes** | Personal Access Token from [https://www.liivo.ai/connect.html](https://www.liivo.ai/connect.html). Injected automatically at deploy time on OSC. |
 | `PARAMETER_STORE_API_KEY` | **Yes** | `ConfigApiKey` of the `eyevinn-app-config-svc` instance. |
 | `PARAMETER_STORE_INSTANCE_NAME` | **Yes** | Name of the `eyevinn-app-config-svc` instance (default `ovcconfig`). |
 | `MINIO_ROOT_PASSWORD` | **Yes** | Deployment-level object-store credential material. Each stack provisioned from here gets its **own** object-store access key id and secret, derived from this value, so a credential issued for one stack cannot read or write another stack's buckets. **Use a high-entropy value** (at least 32 characters, which is what reliably reaches the ~112-bit floor the API enforces — generated, not chosen, e.g. `openssl rand -base64 32`): the derivation key is `scrypt` of this value, and that per-stack isolation holds only while the value is expensive to guess, because anyone holding one stack's leaked credential can otherwise search for it offline. Below that strength the API logs an **error** at startup and for each affected stack, and newly provisioned stacks keep the deployment-wide credential instead; set `ALLOW_SHARED_OBJECT_STORE_CREDENTIAL=true` to acknowledge that deliberately and downgrade the startup line to a warning. Treat it as a root secret: it is never used as a stack credential itself, but it can derive every stack's credential. Rotating it invalidates the derived credentials of already-provisioned stacks (the live instances keep the credential they were created with), exactly as rotating it did before. A stack provisioned by an older build keeps its original deployment-wide credential until it is migrated — see [Moving a legacy stack to a per-stack object-store credential](docs/guides/legacy-stack-object-store-credentials.md) for how to identify one, what re-provisioning costs, and what rotating this value breaks. |
