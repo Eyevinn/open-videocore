@@ -71,10 +71,24 @@
 //     `resolveS3Config?: (stackKey: string) => Promise<EncoreS3Config |
 //     undefined>`, whose undefined result means "use the static s3Config"
 //     (src/encore-scaler/workspace-registry.ts:88, :206-209, :328-330).
+//   - Per-stack object-store serviceId (issue #1404):
+//     `requireObjectStoreServiceId(stack: ObjectStoreServiceIdRecord |
+//     undefined): ObjectStoreServiceId` — the VALIDATED read path, which throws
+//     `UnknownRecordedObjectStoreServiceIdError` on a recorded id this build
+//     does not know and resolves an absent record to
+//     `LEGACY_OBJECT_STORE_SERVICE_ID = 'minio-minio'`
+//     (src/services/object-store-service-id.ts:248-256, :89). Structurally
+//     satisfied by `StackConfig` via `ObjectStoreServiceIdRecord = {
+//     objectStoreServiceId?: string }` (:174-176), which is the field
+//     routes/provision.ts records per stack (param-store.ts).
 
 import { STACK_CONFIG_NAMESPACE } from './workspace-stack.js';
 import { DEPLOYMENT_CONTEXT } from '../auth/workspace.js';
-import { OBJECT_STORE_SERVICE_ID } from './stack.js';
+import {
+  LEGACY_OBJECT_STORE_SERVICE_ID,
+  requireObjectStoreServiceId,
+  type ObjectStoreServiceId
+} from './object-store-service-id.js';
 import { resolveObjectStoreCredential } from './object-store-credentials.js';
 import {
   logObjectStoreClient,
@@ -139,7 +153,19 @@ export type ResolveEncoreS3ConfigDeps = {
   // the in-cluster address via `getInternalEndpoint`
   // (@osaas/client-core lib/core.d.ts:130-148) instead of inferring one; it is
   // optional because an older stored config may not carry it.
-  resolveEndpoint?: (publicEndpoint: string, instanceName?: string) => Promise<string>;
+  //
+  // The third argument (issue #1404) is the OBJECT-STORE SERVICE that stack was
+  // provisioned on, resolved from the same stored config. An instance is only
+  // addressable as (serviceId, name) and the in-cluster host sits in the
+  // namespace named after the serviceId, so both the platform lookup and the
+  // host derivation need it. Optional, and OMITTED for a stack on the legacy
+  // store — which is the resolver's own default — so a legacy spawn makes the
+  // exact call it made before #1404.
+  resolveEndpoint?: (
+    publicEndpoint: string,
+    instanceName?: string,
+    objectStoreServiceId?: string
+  ) => Promise<string>;
 };
 
 // Apply the optional endpoint hook (issue #991) to the PUBLIC endpoint read from
@@ -169,14 +195,30 @@ export type ResolveEncoreS3ConfigDeps = {
 async function mapEndpointForTranscoder(
   publicEndpoint: string,
   resolveEndpoint:
-    | ((publicEndpoint: string, instanceName?: string) => Promise<string>)
+    | ((
+        publicEndpoint: string,
+        instanceName?: string,
+        objectStoreServiceId?: string
+      ) => Promise<string>)
     | undefined,
   instanceName: string | undefined,
+  // The object-store service THIS STACK is on (issue #1404), already resolved
+  // from its stored config by the caller below.
+  objectStoreServiceId: ObjectStoreServiceId,
   log: EncoreS3ConfigLogger
 ): Promise<string> {
   if (!resolveEndpoint) return publicEndpoint;
   try {
-    const mapped = await resolveEndpoint(publicEndpoint, instanceName);
+    // Forward the per-stack serviceId only when it is NOT the legacy store.
+    // The hook defaults an omitted id to the legacy namespace and the legacy
+    // catalog entry (services/internal-minio-endpoint.ts), so for a legacy
+    // stack the two calls are identical in effect — and omitting it keeps a
+    // legacy spawn's call byte-for-byte what it was before #1404, which is what
+    // that ticket requires of every minio-minio path.
+    const mapped =
+      objectStoreServiceId === LEGACY_OBJECT_STORE_SERVICE_ID
+        ? await resolveEndpoint(publicEndpoint, instanceName)
+        : await resolveEndpoint(publicEndpoint, instanceName, objectStoreServiceId);
     return mapped && mapped.length > 0 ? mapped : publicEndpoint;
   } catch (err) {
     log.error(
@@ -333,13 +375,44 @@ export async function resolveEncoreS3Config(
   }
 
   if (config?.minioEndpoint) {
+    // The OBJECT-STORE SERVICE this stack was provisioned on (issue #1404),
+    // from the stack's own record rather than a deployment-wide constant. Read
+    // through the VALIDATED path because everything below ADDRESSES that store:
+    // it selects the `services[]` entry the instance name comes from, the
+    // catalog entry the platform lookup asks about, and the namespace the
+    // in-cluster host is derived in. A record naming a store this build does not
+    // know must therefore fail here, where the cause is visible, rather than
+    // reach OSC as an unrecognised catalog key — the same reason every other
+    // unresolvable condition in this function fails loud.
+    //
+    // A stack with no recorded serviceId (every stack provisioned before #1403)
+    // resolves to the legacy id, so this is byte-identical to the constant it
+    // replaces for all of them. Deferring to a complete static pair mirrors the
+    // branches above: an operator-configured global object store has no
+    // per-stack routing to get wrong.
+    let objectStoreServiceId: ObjectStoreServiceId;
+    try {
+      objectStoreServiceId = requireObjectStoreServiceId(config);
+    } catch (err) {
+      log.error(
+        { err, stackKey, resolvedStack: resolvedStackName, namespace: STACK_CONFIG_NAMESPACE },
+        'encore-scaler: the stack records an object-store service id this build does not know (issue #1404)'
+      );
+      if (staticFallbackConfigured) return undefined;
+      throw err;
+    }
+
     // The object-store instance name, for the platform's `getInternalEndpoint`
     // lookup (issue #991). Read from the config already loaded above, so this
-    // costs no extra parameter-store round trip. Absent on a stack config old
-    // enough to carry no `services[]` entry for the object store, in which case
-    // the resolver falls back to deriving the address from the public endpoint.
+    // costs no extra parameter-store round trip. Matched on the stack's OWN
+    // object-store serviceId (#1404), so a stack whose `services[]` carries
+    // entries for more than one object-store service — a deployment mid-migration
+    // — still selects the instance of the service that stack actually runs on.
+    // Absent on a stack config old enough to carry no `services[]` entry for the
+    // object store, in which case the resolver falls back to deriving the
+    // address from the public endpoint.
     const objectStoreInstanceName = config.services?.find(
-      (s) => s.serviceId === OBJECT_STORE_SERVICE_ID
+      (s) => s.serviceId === objectStoreServiceId
     )?.instanceName;
 
     // Resolve the CREDENTIAL alongside the endpoint, from the SAME stack config
@@ -378,6 +451,7 @@ export async function resolveEncoreS3Config(
       config.minioEndpoint,
       resolveEndpoint,
       objectStoreInstanceName,
+      objectStoreServiceId,
       log
     );
 

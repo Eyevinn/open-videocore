@@ -35,7 +35,12 @@
 //     "minio-minio", protocol: "http", routing: "INTERNAL" }` and
 //     `supportsUpdate: false` (ADR-026 C2) — so the IN-CLUSTER endpoint is the
 //     preferred form of the published URL (D2), and a presigned URL is rejected
-//     (it could never be refreshed on a running instance).
+//     (it could never be refreshed on a running instance). That quoted
+//     association names the LEGACY object store, which is the service every
+//     stack provisioned before #1401 runs on; since #1404 the in-cluster host
+//     this module publishes is built in the namespace of whichever object-store
+//     service the PUBLISHING STACK records, resolved by the caller and applied
+//     inside `resolveEndpoint` below.
 //
 // Scope boundaries (deliberate):
 //   - This module NEVER creates the bucket. Provisioning the
@@ -161,9 +166,12 @@ export function profilesBucketAnonymousReadPolicy(bucket: string = PROFILES_BUCK
  * Build the published index URL for an object-store origin.
  *
  * @param objectStoreEndpoint an absolute object-store base URL — either the
- *   in-cluster form `http://<service>.minio-minio.svc.cluster.local:8080`
- *   (preferred, ADR-026 D2 step 1) or the stack's stored public endpoint
- *   (`StackConfig.minioEndpoint`, D2 step 2).
+ *   in-cluster form
+ *   `http://<service>.<object-store-serviceId>.svc.cluster.local:8080`
+ *   (preferred, ADR-026 D2 step 1), whose second label is the object-store
+ *   service the publishing stack records and is `minio-minio` for every stack
+ *   provisioned before #1401 (issue #1404), or the stack's stored public
+ *   endpoint (`StackConfig.minioEndpoint`, D2 step 2).
  * @returns `<endpoint>/<bucket>/index.yml`, or `undefined` when the endpoint is
  *   absent or not a usable absolute URL (never throws: a malformed stored
  *   endpoint must degrade to the fallback tiers, not fail boot).
