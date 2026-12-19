@@ -45,6 +45,14 @@ import {
 } from './services/storage-backend-registry.js';
 import { PACKAGER_SERVICE_ID } from './services/stack.js';
 import { resolveDefaultObjectStoreServiceId } from './services/object-store-service-id.js';
+// Separate import statement from the same module ON PURPOSE: the startup-refusal
+// test pins the exact source text of the line above (object-store-service-id.
+// test.ts, "startup refusal — production read site"), so the per-stack READ
+// symbols (#1404) are imported here instead of being merged into it.
+import {
+  LEGACY_OBJECT_STORE_SERVICE_ID,
+  resolveObjectStoreServiceId
+} from './services/object-store-service-id.js';
 import { resolveScalerBootConfig } from './services/scaler-boot-config.js';
 import { assetsRouter } from './routes/assets.js';
 import { assetUploadRouter, type StorageFactory } from './routes/asset-upload.js';
@@ -1338,9 +1346,11 @@ const publicBaseUrl = resolvePublicBaseUrl();
 // Reuses the hardened in-cluster seam (ADR-026 C7): the resolver is opt-out
 // (ENCORE_S3_INTERNAL_ENDPOINT=off), PROBED before use and fail-soft back to the
 // stack's stored public endpoint, so the preferred
-// http://<service>.minio-minio.svc.cluster.local:8080 form (which matches the
-// `routing: INTERNAL` OSC itself models for Encore -> object store, C2) is used
-// only when it is actually reachable.
+// http://<service>.<object-store-serviceId>.svc.cluster.local:8080 form — the
+// namespace is the service the stack was provisioned on (issue #1404), which is
+// `minio-minio` for every stack provisioned before #1401 — is used only when it
+// is actually reachable. That form matches the `routing: INTERNAL` OSC itself
+// models for Encore -> object store (C2).
 //
 // Fail-soft end to end: `publishProfileIndex` never throws, and tier 2 is only
 // offered to the resolver on `ok: true`. A deployment with no provisioned object
@@ -1355,6 +1365,45 @@ const resolveProfilesObjectStoreEndpoint = makeInternalEndpointResolver({
   probeTimeoutMs: profilesObjectStoreSettings.probeTimeoutMs,
   log: app.log
 });
+
+/**
+ * The object-store service a given stack was provisioned on (issue #1404), read
+ * from that stack's own `StackConfig.objectStoreServiceId` record through
+ * `resolveObjectStoreServiceId`.
+ *
+ * Needed because `WorkspaceConnections` carries the object-store ENDPOINT and
+ * credential but not the serviceId, and the in-cluster seam needs the service to
+ * know which namespace to derive in and which catalog entry to ask about. One
+ * parameter-store read per publish, which happens at boot and on profile
+ * mutations — not on a request hot path.
+ *
+ * FAIL SOFT, like everything else on the ADR-026 publish path: no parameter
+ * store, no stack name, no stored config, or a failed read all answer with the
+ * legacy id, which is what a stack with no record resolves to anyway. A profile
+ * index must never fail to publish because the serviceId could not be read — the
+ * worst case is the pre-#1404 behaviour (the legacy namespace, which then fails
+ * its probe and falls back to the public endpoint).
+ *
+ * Contract: `ParamStore.loadStackConfig(workspaceId, name): Promise<StackConfig
+ * | undefined>` (services/param-store.ts) and `resolveObjectStoreServiceId(stack:
+ * ObjectStoreServiceIdRecord | undefined): string`
+ * (services/object-store-service-id.ts:198-212).
+ */
+const stackObjectStoreServiceId = async (
+  stackName: string | undefined
+): Promise<string> => {
+  if (!paramStore || !stackName) return LEGACY_OBJECT_STORE_SERVICE_ID;
+  try {
+    const config = await paramStore.loadStackConfig(STACK_CONFIG_NAMESPACE, stackName);
+    return resolveObjectStoreServiceId(config);
+  } catch (err) {
+    app.log.warn(
+      { err, stackName, namespace: STACK_CONFIG_NAMESPACE },
+      'could not read the stack\'s object-store service id; assuming the legacy object store for the in-cluster profiles endpoint (issue #1404)'
+    );
+    return LEGACY_OBJECT_STORE_SERVICE_ID;
+  }
+};
 // SINGLE-SCOPED by construction (issue #1207 review, BLOCKING 1). `stackName` is
 // the ONE stack this publish reads from and writes to: it keys BOTH
 // `stackResolver.resolve()` (which selects the object store the bytes land in,
@@ -1394,8 +1443,26 @@ const publishProfileIndexToObjectStore = makeStackScopedProfileIndexPublisher({
       // "no provisioned object store" case ADR-026 D2 reason 1 keeps on the
       // fallback tiers.
       objectStoreEndpoint: stackResolvedMinioEndpoint(connections),
-      resolveEndpoint: (publicEndpoint: string) =>
-        resolveProfilesObjectStoreEndpoint(publicEndpoint, connections.s3Config?.stackName),
+      resolveEndpoint: async (publicEndpoint: string) => {
+        // The object-store INSTANCE this stack's bytes live in. Its name is the
+        // stack name (every STACK_SERVICES instance is created under it), which
+        // is what `s3Config.stackName` carries — undefined on the env-override
+        // path, where there is no stack record to read.
+        const instanceName = connections.s3Config?.stackName;
+        // ...and the SERVICE that instance belongs to, from that stack's own
+        // record (issue #1404). Omitted when it is the legacy store, which is
+        // both the resolver's default and what a stack with no record resolves
+        // to — so every stack provisioned before #1403 resolves its profiles
+        // endpoint exactly as it did before this change.
+        const objectStoreServiceId = await stackObjectStoreServiceId(instanceName);
+        return objectStoreServiceId === LEGACY_OBJECT_STORE_SERVICE_ID
+          ? resolveProfilesObjectStoreEndpoint(publicEndpoint, instanceName)
+          : resolveProfilesObjectStoreEndpoint(
+              publicEndpoint,
+              instanceName,
+              objectStoreServiceId
+            );
+      },
       // Same resolution as the write target above — the profile store that
       // belongs to `stackName`, never the ambient request-scoped repository.
       listProfiles: () => connections.profiles.list()
@@ -1652,6 +1719,13 @@ function activateScaler(redisUrl: string): void {
   // kept only as the fallback (the platform reports `ports: []` for
   // object-store, so the PORT still comes from ENCORE_S3_INTERNAL_PORT /
   // the 8080 default).
+  //
+  // WHICH object store it addresses is per stack (issue #1404) and is NOT
+  // decided here: `resolveEncoreS3Config` resolves the spawning stack's own
+  // recorded serviceId from the config it has already loaded and passes it into
+  // this resolver per call (services/encore-s3-config.ts). One resolver instance
+  // therefore serves stacks on different object-store services, and its caches
+  // are keyed by (serviceId, instance) so two stacks cannot share an answer.
   const internalEndpointSettings = resolveInternalEndpointSettings(process.env);
   const resolveTranscoderEndpoint = makeInternalEndpointResolver({
     enabled: internalEndpointSettings.enabled,
