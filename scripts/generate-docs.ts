@@ -1883,6 +1883,15 @@ function decodeEntities(s: string): string {
     .replace(/&hellip;/g, '…')
     .replace(/&rsquo;/g, '’')
     .replace(/&nbsp;/g, ' ')
+    // The Swedish letters, spelled as entities in the Search guide's accent-folding
+    // sentence (issue #1406). Without these the plain-text export leaks the raw
+    // `&aring;`/`&auml;`/`&ouml;` into a sentence that is *about* those letters.
+    .replace(/&aring;/g, 'å')
+    .replace(/&Aring;/g, 'Å')
+    .replace(/&auml;/g, 'ä')
+    .replace(/&Auml;/g, 'Ä')
+    .replace(/&ouml;/g, 'ö')
+    .replace(/&Ouml;/g, 'Ö')
     .replace(/&#(\d+);/g, (_, dec) => String.fromCodePoint(Number(dec)))
     .replace(/&#x([0-9a-fA-F]+);/g, (_, hex) => String.fromCodePoint(parseInt(hex, 16)))
     .replace(/&quot;/g, '"')

@@ -345,9 +345,16 @@ in the ops UI.
 
 The single canonical search endpoint. It combines an exact-filter tier (`status`,
 `tags`, `mimeType`, `metadata.<key>`, `tamsFlowId`, `tamsTimerange`, `from`/`to`)
-with a free-text tier (`q`, over name and description) behind one contract; all
-filters are ANDed and results are paginated (`page`/`pageSize`, returned as
-`{ assets, total, page }`).
+with a free-text tier (`q`, over name and description, matched case- and
+accent-insensitively) behind one contract; all filters are ANDed and results are
+paginated (`page`/`pageSize`, returned as `{ assets, total, page }`).
+
+`q` ignores accents on both sides of the comparison, so `cafe` finds `Café` and
+an accented query finds the unaccented title just the same. The exception is
+`å`, `ä` and `ö`: they are letters of their own rather than accented `a`/`o`, so
+`a` never matches `å`/`ä` and `o` never matches `ö`, in either direction.
+Unicode normal form does not matter — a query and a title that differ only in
+NFC vs NFD still match.
 
 `mimeType` filters on the container format extracted from the media and takes
 either a container token (`mp4`, `webm`) or a common media MIME type
@@ -387,10 +394,13 @@ a restart.
 
 > **Deprecated:** `GET /api/v1/assets/search?q=<term>` is a legacy free-text-only
 > alias that returns `{ items }`. It resolves the same assets as
-> `GET /api/v1/search/?q=<term>` and is retained for backward compatibility; new
-> integrations should use the canonical `/api/v1/search` endpoint above. The
-> alias is marked `deprecated` in the OpenAPI spec and sends a `Deprecation`
-> response header.
+> `GET /api/v1/search/?q=<term>` **for an all-ASCII query**, but the two differ on
+> accents: the canonical endpoint ignores them (`cafe` finds `Café`), while this
+> alias matches the stored text literally and is case-insensitive only — `cafe`
+> does not find `Café` here. The alias is retained for backward compatibility;
+> new integrations should use the canonical `/api/v1/search` endpoint above. It
+> is marked `deprecated` in the OpenAPI spec and sends a `Deprecation` response
+> header.
 
 **Auto-scaler**
 

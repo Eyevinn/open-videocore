@@ -335,10 +335,14 @@ export function foldForSearch(value: string): string {
   return value.normalize('NFD').replace(STRIPPED_COMBINING_MARKS, '').normalize('NFC').toLowerCase();
 }
 
-// Does the folded `haystack` contain the folded `needle` (issue #1406)? The one
-// place the free-text substring rule lives, so asset and collection matching
-// stay in lockstep by construction. `undefined` (an absent description) never
-// matches, which is the `?? false` the two call sites had before.
+// Does the folded `haystack` contain `needle` (issue #1406)? Only the haystack
+// is folded here: `needle` MUST already be folded by the caller, because the
+// query term is folded once per request rather than once per candidate string.
+// Both call sites (matchesQuery, matchesCollectionQuery) pre-fold it.
+// The one place the free-text substring rule lives, so asset and collection
+// matching stay in lockstep by construction. `undefined` (an absent
+// description) never matches, which is the `?? false` the two call sites had
+// before.
 export function foldedIncludes(haystack: string | undefined, needle: string): boolean {
   return haystack === undefined ? false : foldForSearch(haystack).includes(needle);
 }

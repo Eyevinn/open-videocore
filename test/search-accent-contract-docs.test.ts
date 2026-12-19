@@ -102,3 +102,44 @@ describe('published contract documents accent-insensitive search (issue #1406)',
     expect(GUIDE).toContain('Café');
   });
 });
+
+// README.md is hand-authored (nothing in scripts/ writes it), so it is NOT
+// covered by the regeneration the block above relies on. It carried the same
+// two claims #1406 retracted and had to be corrected by hand; these pin it so
+// the retracted wording cannot come back on the next hand-edit.
+describe('README documents the same accent rule as the published contract (issue #1406)', () => {
+  const README = readFileSync(resolve(process.cwd(), 'README.md'), 'utf8');
+
+  it('describes the free-text tier as accent-insensitive with the å/ä/ö exception', () => {
+    expect(README).toMatch(/accent-insensitive/);
+    expect(README).toContain('Café');
+    for (const letter of ['å', 'ä', 'ö']) {
+      expect(README).toContain(letter);
+    }
+    expect(README).toMatch(/letters of their own/);
+  });
+
+  it('no longer claims the deprecated alias resolves the same assets unconditionally', () => {
+    // The pre-#1406 sentence, false for an accented query. It may only survive
+    // qualified by the all-ASCII precondition the two endpoints actually agree
+    // under (test/search-parity.test.ts).
+    const unqualified =
+      /resolves the same assets as\s*\n?>?\s*`GET \/api\/v1\/search\/\?q=<term>` and is retained/;
+    expect(README).not.toMatch(unqualified);
+    expect(README).toMatch(/all-ASCII query/);
+    expect(README).toMatch(/NOT accent-insensitive|does not find `Café` here|differ on\s*\n?>?\s*accents/);
+  });
+});
+
+// The plain-text export decodes a fixed allow-list of HTML entities
+// (scripts/generate-docs.ts decodeEntities). The Search guide spells å/ä/ö as
+// entities, so omitting them from that list leaked `&aring;`/`&auml;`/`&ouml;`
+// into a sentence that is *about* those three letters.
+describe('llms-full.txt decodes the Swedish letter entities (issue #1406)', () => {
+  it('contains no raw &aring;/&auml;/&ouml; entities', () => {
+    const llmsFull = readFileSync(resolve(process.cwd(), 'public/docs/llms-full.txt'), 'utf8');
+    expect(llmsFull).not.toMatch(/&(aring|auml|ouml|Aring|Auml|Ouml);/);
+    // And the folded-search sentence is present with the letters rendered.
+    expect(llmsFull).toMatch(/å.{0,10}ä and ö are treated as letters of their own/);
+  });
+});
