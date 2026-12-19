@@ -190,9 +190,22 @@ import {
 } from '../pipeline/scene-detector.js';
 import {
   generateWaveforms,
+  readObjectBytes,
+  WAVEFORM_MAX_INDEX_BYTES,
   type GenerateWaveformsDeps
 } from '../pipeline/waveform.js';
-import type { WaveformStepRunner } from '../pipeline/osc-waveform.js';
+// Waveform READ contract (issue #1388). The stored index is the ONLY source for
+// the tuple, the rational and the payload object keys — the routes below never
+// rebuild a key themselves, they follow `tiers[].objectKey` exactly as
+// waveform.ts documents a reader should.
+import {
+  WAVEFORM_TIERS,
+  WaveformKeyError,
+  waveformIndexObjectKey,
+  type WaveformIndex,
+  type WaveformStepRunner,
+  type WaveformTier
+} from '../pipeline/osc-waveform.js';
 import {
   BUILT_IN_PIPELINES,
   PIPELINE_NAMES,
@@ -972,6 +985,56 @@ const attachExternalIdBodySchema = z.object({
       'Opaque foreign-key value in that system (UUID / numeric id / slug). ' +
         'Required, non-empty.'
     )
+});
+
+// Waveform index read contract (issue #1388).
+//
+// A PROJECTION of the stored index object (`WaveformIndex` /
+// `WaveformStreamIndexEntry`, src/pipeline/osc-waveform.ts:329-359), not a
+// re-declaration: every field below is copied straight off the stored entry, so
+// the wire contract cannot claim a tuple the generator never wrote.
+//
+// What is deliberately NOT on the wire: `tiers[].objectKey`. The bucket layout
+// (`waveform/<assetId>/stream-<i>/f<tier>.json`) is internal and workspace-
+// prefixed by WorkspaceStorage; a client follows `tiers[].url` — the payload
+// route below — exactly as it follows `/:id/thumbnails/:index`.
+const waveformTierSchema = z.object({
+  // One of f1/f4/f16/f64/f256 (WAVEFORM_TIERS), in f1 buckets per output bucket.
+  tier: z.number().int(),
+  // Number of buckets in this tier's payload.
+  bucketCount: z.number().int(),
+  // Where to GET the binary payload for this (stream, tier).
+  url: z.string()
+});
+
+const waveformStreamSchema = z.object({
+  // The PROBED tuple, copied off TechnicalMetadata.audioTracks[]
+  // (AudioTrack, src/data/asset-repo.ts:344-349) by the generator.
+  index: z.number().int(),
+  codec: z.string(),
+  channels: z.number().int(),
+  sampleRateHz: z.number().int(),
+  // Only present when the probe reported a channel layout — AudioTrack carries
+  // no layout field and it is never derived from `channels`.
+  channelLayout: z.string().optional(),
+  // The exact frame rational the buckets are built on ("30000/1001" stays
+  // exact); 25/1 for an audio-only asset (AUDIO_ONLY_FRAME_RATIONAL).
+  frameRational: z.object({ num: z.number().int(), den: z.number().int() }),
+  // Decode rate actually used, and how many PCM samples make one f1 bucket.
+  analysisRateHz: z.number().int(),
+  samplesPerFrame: z.number().int(),
+  generatedAt: z.string(),
+  tiers: z.array(waveformTierSchema)
+});
+
+// The index itself. `streams: []` is the EMPTY index, and it is a 200, not an
+// error (issue #1388): an asset with no audio, a deployment with
+// WAVEFORM_ENABLED unset, and an asset probed before the step existed all look
+// the same to a reader — the index object is simply absent (waveform.ts,
+// "FLAG OFF => ... no index object is written").
+const waveformIndexSchema = z.object({
+  assetId: z.string(),
+  streams: z.array(waveformStreamSchema)
 });
 
 // 409 response envelope for a per-namespace external-id uniqueness conflict
@@ -9172,6 +9235,193 @@ export const assetsRouter: FastifyPluginAsync<AssetsRouterOptions> = async (fast
         request.log
       );
       return reply.code(200).send(assetRead(restored));
+    }
+  );
+
+  // ---------------------------------------------------------------------
+  // WAVEFORM READ ROUTES (issue #1388)
+  //
+  // The generator (#1387) stores ONE index object per asset at
+  // `waveform/<assetId>/index.json` (waveformIndexObjectKey,
+  // osc-waveform.ts:522-529) plus one payload per (stream, tier) at
+  // `waveform/<assetId>/stream-<i>/f<tier>.json` — and waveform.ts states the
+  // reader contract explicitly: "A reader lists/fetches the index for an asset
+  // and follows `tiers[].objectKey`". These routes do exactly that and nothing
+  // else: no key is rebuilt from the tier number, so a generator that changes
+  // its layout cannot strand a reader on a stale guess.
+  //
+  // Auth and tenant scoping are the router's, not new code: `authGate` (401
+  // presence gate — tenant isolation is structural, one stack per instance, per
+  // ADR-018 decision 3 / src/auth/middleware.ts:1-13) and
+  // `resourceAuthorizationPreHandler('asset')` (403) are plugin-scoped
+  // preHandlers on EVERY route here, an id this stack's repository does not
+  // hold is a 404 that leaks no existence, and `storageFor()` hands back
+  // the handle for the stack THIS request resolved (the per-request factory
+  // warmed by the onRequest hook, issue #1058) — so an index key is always read
+  // out of the caller's own stack bucket. Note WorkspaceStorage.scopedKey
+  // (src/data/storage.ts:125-131) normalises and refuses `..`; it adds no
+  // prefix, the bucket IS the boundary.
+
+  // Read the whole stored index for an asset, or `undefined` when there is none.
+  //
+  // ABSENT IS NOT AN ERROR. The object is missing whenever the step never ran
+  // (flag off, no probed audio, asset predates #1387) or every stream failed —
+  // all of which the index route answers with an empty index.
+  //
+  // A corrupt or oversized index object is treated the same way as an absent
+  // one, deliberately: this is a derived, regenerable artefact (a re-probe
+  // rewrites it), and failing a read with a 500 would tell a client to retry
+  // something no retry can fix. The parse failure is logged so an operator can
+  // still see it.
+  async function readWaveformIndex(
+    assetId: string,
+    storage: WorkspaceStorage,
+    log: { warn: (...a: never[]) => void } | import('fastify').FastifyBaseLogger
+  ): Promise<WaveformIndex | undefined> {
+    let indexKey: string;
+    try {
+      // Throws WaveformKeyError for an id that is not usable as a key segment
+      // (assertKeySafeAssetId, osc-waveform.ts:498-507). Repository ids are
+      // ULIDs so this is unreachable in practice; if it ever is reached, no
+      // index can exist for that id, which is the empty-index answer.
+      indexKey = waveformIndexObjectKey(assetId);
+    } catch (err) {
+      if (err instanceof WaveformKeyError) return undefined;
+      throw err;
+    }
+    try {
+      const raw = await readObjectBytes(storage, indexKey, WAVEFORM_MAX_INDEX_BYTES);
+      if (!raw) return undefined;
+      return JSON.parse(new TextDecoder().decode(raw)) as WaveformIndex;
+    } catch (err) {
+      (log as import('fastify').FastifyBaseLogger).warn(
+        { err, assetId, indexKey },
+        'waveform index unreadable; answering with an empty index'
+      );
+      return undefined;
+    }
+  }
+
+  // GET /api/v1/assets/:id/waveform — the index.
+  //   200 — { assetId, streams: [...] }; `streams: []` for an asset with no
+  //         audio, with the step disabled, or probed before the step existed
+  //   404 — unknown or foreign asset (existence is not leaked)
+  //   501 — object storage is not configured on this deployment
+  app.get(
+    '/:id/waveform',
+    {
+      schema: {
+        params: z.object({ id: z.string() }),
+        response: { 200: waveformIndexSchema, 404: errorSchema, 501: errorSchema }
+      }
+    },
+    async (request, reply) => {
+      const asset = await repo.get(request.params.id);
+      if (!asset) return reply.code(404).send({ error: 'not_found' });
+      // Unlike the empty index, "no object store at all" is NOT an empty index:
+      // the deployment cannot answer the question, which is the same 501 the
+      // other object-reading routes on this router return.
+      if (!storageFor) {
+        return reply
+          .code(501)
+          .send({ error: 'not_configured', message: 'object storage is not configured' });
+      }
+      const index = await readWaveformIndex(asset.id, storageFor(), request.log);
+      const streams = (index?.streams ?? []).map((stream) => ({
+        index: stream.index,
+        codec: stream.codec,
+        channels: stream.channels,
+        sampleRateHz: stream.sampleRateHz,
+        ...(stream.channelLayout !== undefined ? { channelLayout: stream.channelLayout } : {}),
+        frameRational: stream.frameRational,
+        analysisRateHz: stream.analysisRateHz,
+        samplesPerFrame: stream.samplesPerFrame,
+        generatedAt: stream.generatedAt,
+        tiers: (stream.tiers ?? []).map((tier) => ({
+          tier: tier.tier,
+          bucketCount: tier.bucketCount,
+          url: `/api/v1/assets/${asset.id}/waveform/${stream.index}/${tier.tier}`
+        }))
+      }));
+      return reply.code(200).send({ assetId: asset.id, streams });
+    }
+  );
+
+  // GET /api/v1/assets/:id/waveform/:stream/:tier — one payload, as bytes.
+  //
+  // Proxied through the API with the deployment's storage credentials, like
+  // `/:id/thumbnails/:index`: the bucket stays private and the caller is already
+  // holding a bearer token for this router.
+  //
+  // Served as `application/octet-stream` (issue #1388's call). The bytes are the
+  // payload object exactly as the generator wrote it (WaveformPayload,
+  // osc-waveform.ts:361-375) — this route never re-encodes or re-shapes them.
+  //   200 — the payload bytes
+  //   404 — unknown/foreign asset, no index, unknown stream, unknown tier, or
+  //         an index entry whose object is gone
+  //   501 — object storage is not configured on this deployment
+  app.get(
+    '/:id/waveform/:stream/:tier',
+    {
+      schema: {
+        // No `response` map, exactly like `/:id/thumbnails/:index`: the 200 body
+        // is a byte stream, and declaring a response schema would put the zod
+        // serializer in front of a Readable.
+        params: z.object({ id: z.string(), stream: z.string(), tier: z.string() })
+      }
+    },
+    async (request, reply) => {
+      const asset = await repo.get(request.params.id);
+      if (!asset) return reply.code(404).send({ error: 'not_found' });
+      if (!storageFor) {
+        return reply
+          .code(501)
+          .send({ error: 'not_configured', message: 'object storage is not configured' });
+      }
+
+      // Both path segments are plain integers. A non-numeric or unknown value is
+      // a 404 (not a 400): the only thing the caller can conclude is that no
+      // such payload exists, which is exactly what an out-of-range thumbnail
+      // index answers too.
+      const streamIndex = Number(request.params.stream);
+      const tierValue = Number(request.params.tier);
+      if (!Number.isInteger(streamIndex) || !Number.isInteger(tierValue)) {
+        return reply.code(404).send({ error: 'not_found' });
+      }
+      if (!(WAVEFORM_TIERS as readonly number[]).includes(tierValue)) {
+        return reply.code(404).send({ error: 'not_found' });
+      }
+
+      const storage = storageFor();
+      const index = await readWaveformIndex(asset.id, storage, request.log);
+      const stream = index?.streams?.find((s) => s.index === streamIndex);
+      if (!stream) return reply.code(404).send({ error: 'not_found' });
+      const tier = stream.tiers?.find((t) => t.tier === (tierValue as WaveformTier));
+      if (!tier) return reply.code(404).send({ error: 'not_found' });
+
+      // The index names the key; confirm the object is actually there before
+      // streaming. statObject resolves undefined for a missing key
+      // (src/data/storage.ts:146-156), so an index left pointing at a deleted
+      // payload is a 404 rather than a 500 from getObject.
+      const stat = await storage.statObject(tier.objectKey);
+      if (!stat) {
+        request.log.warn(
+          { assetId: asset.id, streamIndex, tier: tier.tier, objectKey: tier.objectKey },
+          'waveform index names a payload object that is missing'
+        );
+        return reply.code(404).send({ error: 'not_found' });
+      }
+
+      const body = await storage.getObject(tier.objectKey);
+      return reply
+        .header('Content-Type', 'application/octet-stream')
+        .header('Content-Length', String(stat.size))
+        // Deterministic per (asset, stream, tier) and only rewritten by a
+        // re-probe, so a short private cache is safe and the etag lets a client
+        // revalidate rather than re-download.
+        .header('ETag', stat.etag)
+        .header('Cache-Control', 'private, max-age=300')
+        .send(body);
     }
   );
 };
