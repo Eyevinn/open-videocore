@@ -57,8 +57,22 @@
 //
 // OSC FRICTION: eyevinn-ffmpeg-s3 has no waveform/astats capability that returns
 // data through any documented channel, and the OSC catalog's get-service-schema
-// returns provisioning config only (docs/contracts/README.md). Logged in
-// docs/osc-feedback/incoming-ffmpeg-s3-no-readable-audio-statistics.md.
+// returns provisioning config only (docs/contracts/README.md). Logged in the
+// agent-team repo as `docs/osc-feedback/incoming-ffmpeg-s3-no-readable-audio-statistics.md`
+// (eng-open-videocore-agents; friction logs live there per CLAUDE.md rule 6, not
+// in this repo — an earlier revision of this comment cited the path as if it
+// were repo-local, where it does not exist).
+//
+// WHO CALLS THIS
+// `makeOscWaveformStep` below is resolved per request from the stack record
+// (runner-option.ts `runnerFactory`, like the thumbnail/clip runners) and handed
+// to `generateWaveforms` (src/pipeline/waveform.ts), which the metadata
+// extractor dispatches detached after a SUCCESSFUL probe
+// (src/pipeline/metadata-extractor.ts, `deps.waveform`). Hanging the step off the
+// probe is what makes issue #1387's "a re-probe refreshes the stored tuple" true
+// by construction: every path that re-probes an asset (ingest, the
+// POST /:id/extract-metadata re-drive, the URL-pull follow-up) runs the step
+// again against the freshly probed `technicalMetadata.audioTracks`.
 //
 // FAILURE SEMANTICS
 // Per-stream. A stream whose job or read-back fails contributes NO index entry
@@ -78,16 +92,20 @@ import { pollOscJobUntilDone, DEFAULT_JOB_POLL_TIMEOUT_MS } from './osc-job-poll
 import { captureJobLogs, OscJobError } from './osc-job-log.js';
 import type { AudioTrack, TechnicalMetadata } from '../data/asset-repo.js';
 
-// Env flag gating the whole step. OFF BY DEFAULT (issue #1387): only the exact
-// strings below enable it, so a typo leaves waveform generation disabled rather
-// than silently decoding every ingest.
+// Env flag gating the whole step. OFF BY DEFAULT (issue #1387).
+//
+// ACCEPTED VALUES follow the THUMBNAIL_MULTI_SIZE house style verbatim
+// (src/pipeline/thumbnail.ts:64, `process.env['THUMBNAIL_MULTI_SIZE'] === 'true'`,
+// documented in README.md: "only the exact string `true` enables it, so a typo
+// (`TRUE`, `1`, `yes`) fails safe"). An earlier revision of this file also
+// accepted `1`/`yes`/`on` and case-folded — a LOOSER contract than the one it
+// claimed to follow, which would have let `WAVEFORM_ENABLED=1` silently start
+// decoding every ingest in a deployment whose operator read the thumbnail row
+// and expected `1` to be inert. One flag style per codebase: exact `true`.
 export const WAVEFORM_ENABLED_ENV = 'WAVEFORM_ENABLED';
 
 export function waveformEnabled(env: NodeJS.ProcessEnv = process.env): boolean {
-  const raw = env[WAVEFORM_ENABLED_ENV];
-  if (raw === undefined) return false;
-  const v = raw.trim().toLowerCase();
-  return v === '1' || v === 'true' || v === 'yes' || v === 'on';
+  return env[WAVEFORM_ENABLED_ENV] === 'true';
 }
 
 // Zoom tiers, in f1 buckets per output bucket. f1 is one bucket per video frame;
@@ -110,6 +128,120 @@ export const WAVEFORM_PAYLOAD_VERSION = 1;
 // metadata-extractor.ts:188-192). Issue #1387 fixes this at 25/1.
 export const AUDIO_ONLY_FRAME_RATIONAL: FrameRational = { num: 25, den: 1 };
 
+// ---------------------------------------------------------------------------
+// POLL BUDGET (ADR-027 D8 / D8.2), following the osc-scene-detect-ffmpeg-s3.ts
+// precedent rather than the shared 5-minute default.
+//
+// Like scene detection, this step DECODES THE WHOLE FILE (it cannot seek: every
+// frame's peak is the output), so DEFAULT_JOB_POLL_TIMEOUT_MS — sized for a
+// seek/stream-copy job — is not a sensible ceiling: a 90-minute source would be
+// abandoned at 5 minutes while the job was still running, and the PCM object
+// would be left behind with no reader. And like scene detection the budget is
+// paired with the presigned source URL's lifetime, because that URL is ffmpeg's
+// `-i`: a budget that outlives the URL does not wait longer, it guarantees a
+// mid-decode 403.
+//
+// The pairing is RESOLVED, not asserted in prose (D8.2): the ceiling is
+// re-derived per call from the TTL this deployment is configured with
+// (WAVEFORM_URL_TTL_SECONDS, src/pipeline/waveform.ts), and a configured budget
+// above it is CLAMPED and warn-logged — not a startup failure, because the step
+// is dispatched detached on every ingest and one env-var mistake must not fail
+// the step for every asset. Same clamp-and-log reasoning, same 5/6 fraction, and
+// the same default ratio (25 min of a 30 min TTL) as the scene detector.
+// ---------------------------------------------------------------------------
+
+// TTL of the presigned GET URL handed to the decode job, in seconds. It is
+// ffmpeg's `-i` for the whole decode, so it is the ceiling the poll budget is
+// resolved against (below). Same default and same degradation rule as
+// sceneUrlTtlSeconds() (src/pipeline/scene-detector.ts:56-63).
+export const DEFAULT_WAVEFORM_URL_TTL_SECONDS = 30 * 60; // 30 minutes
+export const WAVEFORM_URL_TTL_ENV = 'WAVEFORM_URL_TTL_SECONDS';
+
+export function waveformUrlTtlSeconds(env: NodeJS.ProcessEnv = process.env): number {
+  const raw = env[WAVEFORM_URL_TTL_ENV];
+  if (!raw) return DEFAULT_WAVEFORM_URL_TTL_SECONDS;
+  const parsed = Number.parseInt(raw, 10);
+  return Number.isFinite(parsed) && parsed > 0 ? parsed : DEFAULT_WAVEFORM_URL_TTL_SECONDS;
+}
+
+export const DEFAULT_WAVEFORM_POLL_BUDGET_MS = 25 * 60_000; // 25 minutes
+
+// Env override for the per-stream poll budget, in SECONDS — the same unit as
+// WAVEFORM_URL_TTL_SECONDS, which it must be configured against. Non-numeric or
+// non-positive values fall back to the default.
+export const WAVEFORM_POLL_BUDGET_ENV = 'WAVEFORM_POLL_BUDGET_SECONDS';
+
+// Fraction of the presigned-GET lifetime the poll budget may occupy. 5/6 is the
+// ratio the pair of defaults already expresses (25 min of a 30 min TTL), so
+// deriving the ceiling from the configured TTL reproduces the chosen defaults
+// exactly while leaving ~17% of the URL's life as headroom for queueing and
+// image pull (SCENE_POLL_BUDGET_TTL_FRACTION, osc-scene-detect-ffmpeg-s3.ts:116).
+export const WAVEFORM_POLL_BUDGET_TTL_FRACTION = 5 / 6;
+
+export function waveformPollBudgetCeilingMs(ttlSeconds: number): number {
+  return Math.floor(ttlSeconds * 1000 * WAVEFORM_POLL_BUDGET_TTL_FRACTION);
+}
+
+// The configured budget before it is checked against the TTL.
+export function configuredWaveformPollBudgetMs(env: NodeJS.ProcessEnv = process.env): number {
+  const raw = env[WAVEFORM_POLL_BUDGET_ENV];
+  if (!raw) return DEFAULT_WAVEFORM_POLL_BUDGET_MS;
+  const parsed = Number.parseInt(raw, 10);
+  return Number.isFinite(parsed) && parsed > 0 ? parsed * 1000 : DEFAULT_WAVEFORM_POLL_BUDGET_MS;
+}
+
+export type WaveformPollBudget = {
+  // The budget to actually pass to pollOscJobUntilDone.
+  budgetMs: number;
+  // What was configured before clamping (caller/env/default).
+  requestedMs: number;
+  // The TTL the ceiling was derived from, and the ceiling itself.
+  ttlSeconds: number;
+  ceilingMs: number;
+  // True when the configured budget outlived the URL and was cut back.
+  clamped: boolean;
+};
+
+export function resolveWaveformPollBudgetMs(
+  ttlSeconds: number,
+  requestedMs?: number,
+  env: NodeJS.ProcessEnv = process.env
+): WaveformPollBudget {
+  const requested =
+    typeof requestedMs === 'number' && Number.isFinite(requestedMs) && requestedMs > 0
+      ? requestedMs
+      : configuredWaveformPollBudgetMs(env);
+  const ceilingMs = waveformPollBudgetCeilingMs(ttlSeconds);
+  const clamped = requested > ceilingMs;
+  return {
+    budgetMs: clamped ? ceilingMs : requested,
+    requestedMs: requested,
+    ttlSeconds,
+    ceilingMs,
+    clamped
+  };
+}
+
+// The operator-facing warning for a clamped budget. Separated from the runner so
+// the message is assertable without running a job (scenePollBudgetWarning,
+// osc-scene-detect-ffmpeg-s3.ts:184).
+export function waveformPollBudgetWarning(budget: WaveformPollBudget): string {
+  const below =
+    budget.budgetMs < DEFAULT_JOB_POLL_TIMEOUT_MS
+      ? ` The clamped budget is BELOW the shared ${DEFAULT_JOB_POLL_TIMEOUT_MS / 1000}s` +
+        ` job-poll default, so the waveform decode now has less time than every other` +
+        ` ephemeral job in this deployment.`
+      : '';
+  return (
+    `[waveform] configured poll budget ${budget.requestedMs / 1000}s exceeds the ` +
+    `presigned source URL's usable lifetime (WAVEFORM_URL_TTL_SECONDS=${budget.ttlSeconds}s, ` +
+    `usable ceiling ${budget.ceilingMs / 1000}s); clamping to ${budget.budgetMs / 1000}s. ` +
+    `A budget above the TTL cannot work: the URL is ffmpeg's input, so the job would ` +
+    `fail mid-decode with a 403 instead of waiting longer. Raise WAVEFORM_URL_TTL_SECONDS ` +
+    `together with ${WAVEFORM_POLL_BUDGET_ENV} if longer decodes are needed.${below}`
+  );
+}
+
 // Lowest PCM sample rate we will ask ffmpeg to resample to. The analysis rate is
 // always an exact integer multiple of the frame rational's numerator, so raising
 // it never moves a bucket boundary — it only gives the resampler a sane target
@@ -120,6 +252,17 @@ export const MIN_ANALYSIS_RATE_HZ = 8000;
 // `-ac 1`.
 const BYTES_PER_SAMPLE = 2;
 const FULL_SCALE = 32768;
+
+// Hard cap on the transient PCM this process will hold for ONE stream, in bytes
+// (PR #1410 review, non-blocking "in-memory PCM up to 864 MB for a 4h asset").
+// The fold is a single pass over the whole stream, so the bytes cannot be
+// streamed away under the current read-back shape — the honest mitigation is a
+// bound. 256 MB of mono s16le at the worst-case 48 kHz analysis rate is ~46 min
+// of audio and, at the common 8 kHz rate (any integer frame rational), ~4.6 h;
+// past that the stream is DROPPED from the index with a warning rather than
+// read into an OOM that would take the whole API process down with it. Override
+// per deployment with `maxPcmBytes` on the job api.
+export const WAVEFORM_MAX_PCM_BYTES = 256 * 1024 * 1024;
 
 // The ONLY statuses that mean the job finished successfully. ALLOW-list, mirrored
 // from osc-scene-detect-ffmpeg-s3.ts:201-204 / osc-clip.ts SUCCESS_STATUSES
@@ -163,8 +306,20 @@ export type OscWaveformJobApi = {
   removeAudioObject?: (objectKey: string) => Promise<void>;
   // Write one (stream, tier) payload to the core-managed object store.
   putWaveformObject: (objectKey: string, body: Uint8Array, contentType: string) => Promise<void>;
-  // Per-job poll budget; defaults to the shared ephemeral-job default.
-  pollTimeoutMs?: number;
+  // Per-stream poll budget (ADR-027 D8). Defaults to the configured budget
+  // (WAVEFORM_POLL_BUDGET_SECONDS, else DEFAULT_WAVEFORM_POLL_BUDGET_MS) and is,
+  // in either case, clamped to the presigned-URL TTL by
+  // resolveWaveformPollBudgetMs (D8.2) — a caller cannot opt out of the pairing.
+  pollBudgetMs?: number;
+  // The presigned-GET TTL the budget is checked against, in seconds. Defaults to
+  // waveformUrlTtlSeconds(); a caller that presigns the source URL itself MUST
+  // pass the same number it presigned with (src/pipeline/waveform.ts does).
+  urlTtlSeconds?: number;
+  // Hard cap on the transient PCM object this process will hold in memory, in
+  // bytes. See WAVEFORM_MAX_PCM_BYTES: the fold needs the whole stream, so an
+  // oversized source is REFUSED for that stream (one dropped index entry)
+  // instead of being read into an OOM.
+  maxPcmBytes?: number;
   keyPrefix?: string;
   logger?: {
     warn?(...a: unknown[]): void;
@@ -324,6 +479,31 @@ export function waveformPcmObjectKey(
   return `${prefix}pcm/${jobName}.s16le`;
 }
 
+// Asset ids this module is willing to put in an object key (PR #1410 review,
+// non-blocking "unvalidated assetId in object keys"). Ids are repository-minted
+// UUIDs, but this module builds a key by string concatenation, so an id
+// containing `/` or `..` would silently write OUTSIDE the waveform prefix —
+// past the prefix the orphan sweep and the per-asset delete both scan. Rejected
+// loudly at key-build time instead: a caller handing in a malformed id gets one
+// dropped stream, not a payload in another asset's namespace.
+const SAFE_ASSET_ID = /^[A-Za-z0-9][A-Za-z0-9._-]*$/;
+
+export class WaveformKeyError extends Error {
+  constructor(message: string) {
+    super(message);
+    this.name = 'WaveformKeyError';
+  }
+}
+
+export function assertKeySafeAssetId(assetId: string): string {
+  if (!SAFE_ASSET_ID.test(assetId) || assetId.includes('..')) {
+    throw new WaveformKeyError(
+      `asset id ${JSON.stringify(assetId)} is not usable as an object-key segment`
+    );
+  }
+  return assetId;
+}
+
 // Deterministic key for one stored (stream, tier) payload. Deterministic so a
 // re-run (re-probe, retry, resumed ingest) OVERWRITES rather than accumulating —
 // the step is idempotent per asset.
@@ -333,7 +513,17 @@ export function waveformPayloadObjectKey(
   tier: WaveformTier,
   prefix: string = WAVEFORM_KEY_PREFIX
 ): string {
-  return `${prefix}${assetId}/stream-${streamIndex}/f${tier}.json`;
+  return `${prefix}${assertKeySafeAssetId(assetId)}/stream-${streamIndex}/f${tier}.json`;
+}
+
+// Deterministic key for the per-asset index (issue #1387, "store index metadata
+// per stream"). One object per asset, overwritten on every run, so a re-probe
+// REPLACES the stored tuple rather than appending a second index.
+export function waveformIndexObjectKey(
+  assetId: string,
+  prefix: string = WAVEFORM_KEY_PREFIX
+): string {
+  return `${prefix}${assertKeySafeAssetId(assetId)}/index.json`;
 }
 
 // `s3://bucket/key` destination for the native S3 writer. Same form as
@@ -534,6 +724,52 @@ export async function runWaveformStep(
   return index;
 }
 
+// ---------------------------------------------------------------------------
+// FACTORY + the shape the ingest caller injects.
+//
+// The credentials half of OscWaveformJobApi (OSC context, SDK functions, the
+// stack's object-store endpoint/bucket) is resolved ONCE per request from the
+// stack record, exactly like the thumbnail / re-wrap / clip runners
+// (`runnerFactory`, src/pipeline/runner-option.ts). The object-IO half is
+// supplied per call by the orchestrator (src/pipeline/waveform.ts), which holds
+// the WorkspaceStorage handle for the asset's stack. Splitting them keeps the
+// two things that are resolved at different times from being resolved together.
+// ---------------------------------------------------------------------------
+
+export type WaveformObjectIo = Pick<
+  OscWaveformJobApi,
+  'readAudioObject' | 'putWaveformObject'
+> &
+  Partial<
+    Pick<
+      OscWaveformJobApi,
+      'removeAudioObject' | 'urlTtlSeconds' | 'maxPcmBytes' | 'keyPrefix' | 'logger'
+    >
+  >;
+
+export type WaveformStepRunner = (
+  params: WaveformStepParams,
+  io: WaveformObjectIo
+) => Promise<WaveformIndex>;
+
+export type OscWaveformStepConfig = Pick<
+  OscWaveformJobApi,
+  | 'context'
+  | 'createJob'
+  | 'getJob'
+  | 'getLogsForInstance'
+  | 'removeJob'
+  | 's3Endpoint'
+  | 's3AccessKey'
+  | 's3SecretKey'
+  | 's3Bucket'
+> &
+  Partial<Pick<OscWaveformJobApi, 'pollBudgetMs' | 'keyPrefix'>>;
+
+export function makeOscWaveformStep(cfg: OscWaveformStepConfig): WaveformStepRunner {
+  return (params, io) => runWaveformStep(params, { ...cfg, ...io });
+}
+
 // One ephemeral eyevinn-ffmpeg-s3 job: create -> poll to a terminal status ->
 // read the PCM object back -> fold -> delete the object. The job itself is
 // removed before the read-back, exactly as makeFfmpegS3SceneDetector does
@@ -559,10 +795,21 @@ async function decodeOneStream(
     s3EndpointUrl: api.s3Endpoint
   });
 
+  // ADR-027 D8.2: the wait budget is resolved against the TTL this deployment
+  // presigns with, and a budget that outlived the URL is clamped + warn-logged
+  // once per decode (the step is detached, so this log line is the only notice).
+  const budget = resolveWaveformPollBudgetMs(
+    api.urlTtlSeconds ?? waveformUrlTtlSeconds(),
+    api.pollBudgetMs
+  );
+  if (budget.clamped) {
+    (api.logger?.warn ?? console.warn)(waveformPollBudgetWarning(budget));
+  }
+
   let failure: string | undefined;
   try {
     const status = await pollOscJobUntilDone(api, FFPROBE_SERVICE_ID, name, sat, {
-      timeoutMs: api.pollTimeoutMs ?? DEFAULT_JOB_POLL_TIMEOUT_MS
+      timeoutMs: budget.budgetMs
     });
     if (!SUCCESS_STATUSES.has(status)) {
       failure = `OSC waveform job "${name}" ended with non-success status "${status}"`;
@@ -602,6 +849,16 @@ async function decodeOneStream(
     await cleanup();
     throw new Error(
       `OSC waveform job "${name}" reported success but its PCM object "${pcmKey}" is missing`
+    );
+  }
+
+  const maxPcmBytes = api.maxPcmBytes ?? WAVEFORM_MAX_PCM_BYTES;
+  if (pcm.byteLength > maxPcmBytes) {
+    await cleanup();
+    throw new WaveformDecodeError(
+      `OSC waveform job "${name}" produced ${pcm.byteLength} bytes of PCM, above the ` +
+        `${maxPcmBytes}-byte in-memory fold cap; dropping this stream rather than ` +
+        `buffering it (raise maxPcmBytes only on a deployment sized for it)`
     );
   }
 

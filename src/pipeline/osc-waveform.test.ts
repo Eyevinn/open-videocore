@@ -99,9 +99,14 @@ describe('waveform feature flag', () => {
     expect(waveformEnabled({ [WAVEFORM_ENABLED_ENV]: '0' } as NodeJS.ProcessEnv)).toBe(false);
     expect(waveformEnabled({ [WAVEFORM_ENABLED_ENV]: '' } as NodeJS.ProcessEnv)).toBe(false);
   });
-  it('is on for the documented opt-in values', () => {
-    for (const v of ['1', 'true', 'TRUE', 'yes', 'on']) {
-      expect(waveformEnabled({ [WAVEFORM_ENABLED_ENV]: v } as NodeJS.ProcessEnv)).toBe(true);
+  // House style (THUMBNAIL_MULTI_SIZE, src/pipeline/thumbnail.ts:64): ONLY the
+  // exact string `true` opts in. The earlier revision of this suite asserted the
+  // looser `1`/`yes`/`on`/`TRUE` set, which contradicted the style this flag's
+  // README row claims to follow (PR #1410 review, finding 3).
+  it('is on only for the exact string true', () => {
+    expect(waveformEnabled({ [WAVEFORM_ENABLED_ENV]: 'true' } as NodeJS.ProcessEnv)).toBe(true);
+    for (const v of ['1', 'TRUE', 'True', 'yes', 'on', ' true']) {
+      expect(waveformEnabled({ [WAVEFORM_ENABLED_ENV]: v } as NodeJS.ProcessEnv)).toBe(false);
     }
   });
 });
