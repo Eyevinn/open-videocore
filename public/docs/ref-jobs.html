@@ -308,7 +308,7 @@ footer.doc-footer{border-top:1px solid var(--border); margin-top:60px; padding-t
     
 <article class="endpoint" id="get-api-v1-jobs">
   <h3><span class="badge badge-GET">GET</span> <code class="path">/api/v1/jobs/</code></h3>
-  <p class="endpoint-desc">List background jobs.</p>
+  <p class="endpoint-desc">List background jobs, newest first. `limit` and `offset` cut each page out of that one creation-time order, so page 2 is strictly older than page 1 and walking the pages of an unchanging list visits every job exactly once. `total` is a count of matching jobs, counted up to 10,000 — a deployment holding more jobs than that reports `10000`, not the true number.</p>
   
   <h4>Parameters</h4><table class="params"><thead><tr><th>Name</th><th>In</th><th>Type</th><th>Required</th></tr></thead><tbody><tr><td><code>limit</code></td><td><span class="tag-query">query</span></td><td>number</td><td>optional</td></tr><tr><td><code>offset</code></td><td><span class="tag-query">query</span></td><td>number</td><td>optional</td></tr></tbody></table>
   
