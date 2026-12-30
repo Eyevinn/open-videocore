@@ -547,6 +547,9 @@
                     "sceneDetectInstanceName": {
                       "type": "string"
                     },
+                    "sceneDetectEnabled": {
+                      "type": "boolean"
+                    },
                     "options": {
                       "type": "object",
                       "properties": {
