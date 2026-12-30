@@ -29,6 +29,13 @@ import {
   makeScalerConfigStore,
   type StackConfig
 } from './services/param-store.js';
+// Shared default bucket names (issue #1301). Same module the provision route
+// resolves bound buckets from, so the process-wide fallback below and the
+// buckets a stack is actually created with have one definition.
+import {
+  DEFAULT_PACKAGED_BUCKET,
+  DEFAULT_SOURCE_BUCKET
+} from './services/custom-buckets.js';
 import { saveSecret } from '@osaas/client-core';
 import {
   StorageBackendRegistry,
@@ -37,6 +44,15 @@ import {
   type SecretStore
 } from './services/storage-backend-registry.js';
 import { PACKAGER_SERVICE_ID } from './services/stack.js';
+import { resolveDefaultObjectStoreServiceId } from './services/object-store-service-id.js';
+// Separate import statement from the same module ON PURPOSE: the startup-refusal
+// test pins the exact source text of the line above (object-store-service-id.
+// test.ts, "startup refusal — production read site"), so the per-stack READ
+// symbols (#1404) are imported here instead of being merged into it.
+import {
+  LEGACY_OBJECT_STORE_SERVICE_ID,
+  resolveObjectStoreServiceId
+} from './services/object-store-service-id.js';
 import { resolveScalerBootConfig } from './services/scaler-boot-config.js';
 import { assetsRouter } from './routes/assets.js';
 import { assetUploadRouter, type StorageFactory } from './routes/asset-upload.js';
@@ -49,6 +65,7 @@ import { collectionsRouter } from './routes/collections.js';
 import { auditRouter } from './routes/audit.js';
 import { storageRouter } from './routes/storage.js';
 import { exportDestinationsRouter } from './routes/export-destinations.js';
+import { drmConfigRouter } from './routes/drm-config.js';
 import { UPLOAD_CONTENT_TYPES } from './data/media-types.js';
 import { WorkspaceStorage } from './data/storage.js';
 import { couchServer, StackCouch } from './data/couchdb.js';
@@ -110,9 +127,19 @@ import { makeOscProbeRunner } from './pipeline/osc-ffprobe.js';
 import { extractTechnicalMetadata, type ProbeRunner } from './pipeline/metadata-extractor.js';
 import { makeOscSubtitleGenerator } from './pipeline/osc-auto-subtitles.js';
 import type { SubtitleGenerator } from './pipeline/subtitle-generator.js';
-import { makeOscSceneDetector } from './pipeline/osc-scene-detect.js';
+import {
+  makeFfmpegS3SceneDetector,
+  configuredScenePollBudgetMs
+} from './pipeline/osc-scene-detect-ffmpeg-s3.js';
+import { sceneUrlTtlSeconds } from './pipeline/scene-detector.js';
 import type { SceneDetector } from './pipeline/scene-detector.js';
+import type { SceneDetectObjectStore } from './services/workspace-stack.js';
 import { makeOscThumbnailExtractor } from './pipeline/osc-thumbnail.js';
+import {
+  makeOscWaveformStep,
+  configuredWaveformPollBudgetMs,
+  type WaveformStepRunner
+} from './pipeline/osc-waveform.js';
 import type { FrameExtractor } from './pipeline/thumbnail.js';
 import { makeOscRewrapRunner } from './pipeline/osc-rewrap.js';
 import type { RewrapRunner } from './pipeline/rewrap.js';
@@ -130,6 +157,9 @@ import {
   PerWorkspaceCommentRepository,
   PerWorkspacePipelineRepository
 } from './data/per-workspace-repos.js';
+// Media ID backfill startup migration (issue #1367), OFF by default behind
+// MEDIA_ID_BACKFILL_ENABLED.
+import { runMediaIdBackfillOnStartup } from './data/media-id-backfill.js';
 import { adminRouter } from './routes/admin.js';
 import { scalerRouter } from './routes/scaler.js';
 import { usageRouter } from './routes/usage.js';
@@ -201,7 +231,12 @@ import { WorkspaceEncoreScalerRegistry } from './encore-scaler/workspace-registr
 import { valkeyConnectionId } from './encore-scaler/valkey-connection-id.js';
 import { resolveJobThroughputCap } from './encore-scaler/job-throughput-cap.js';
 import { resolveUploadPartSizeBytes } from './encore-scaler/upload-part-size.js';
+import { resolveMaxConcurrentSpawns } from './encore-scaler/spawn-admission.js';
 import { decideRetry, clearRetryState, makePriorAttemptCanceler } from './encore-scaler/retry-store.js';
+// #1218: the drop/failure signal shape the stall detector reuses, so a silently
+// hung transcode converges on the same handler as a reconcile-detected drop.
+import type { DroppedJob } from './encore-scaler/types.js';
+import { DEFAULT_TRANSCODE_STALL_TIMEOUT_MS } from './pipeline/transcode-stall-detector.js';
 import { decodeEncoreJobId } from './data/job-repo.js';
 import { DEPLOYMENT_CONTEXT } from './auth/workspace.js';
 import {
@@ -334,6 +369,34 @@ await app.register(helmet, {
   }
 });
 
+// Default object-store serviceId for NEW stacks (issue #1403), from
+// DEFAULT_OBJECT_STORE_SERVICE_ID. VALIDATED HERE, AT STARTUP: an unrecognised
+// value throws UnknownObjectStoreServiceIdError from this module-scope call and
+// the process refuses to boot with a message naming the variable, the bad value
+// and the accepted set. That is the point of reading it here rather than at
+// first use — a serviceId is an OSC catalog key, so a typo would otherwise
+// surface as an opaque 404 on the first provision, possibly days later.
+//
+// Unset (the normal case) resolves to the legacy id, so existing deployments
+// boot and provision exactly as before.
+//
+// WHAT THE RESOLVED VALUE DOES AND DOES NOT DO, so this log line cannot be read
+// as more than it is (review finding 2 on PR #1407): routes/provision.ts reads
+// the same variable and RECORDS the resolved id on every stack it provisions
+// (StackConfig.objectStoreServiceId). It does NOT change which service is
+// CREATED — the create mapping for the second object store is deferred to the
+// #1401 consumer tickets (#1404/#1405) — so a value naming a store this build
+// cannot create is refused per provision request, not applied. This call exists
+// to make an unknown value a startup refusal; the value logged below is
+// informational.
+const defaultObjectStoreServiceId = resolveDefaultObjectStoreServiceId(
+  process.env
+);
+app.log.info(
+  { defaultObjectStoreServiceId },
+  'DEFAULT_OBJECT_STORE_SERVICE_ID accepted at startup; recorded on newly provisioned stacks (the created object store is unchanged until the #1401 consumer tickets land)'
+);
+
 // OSC context — reads OSC_ACCESS_TOKEN from environment.
 // On OSC this is injected at runtime; locally set it in .env.
 const oscContext = new Context();
@@ -462,7 +525,8 @@ const storageBackendRegistry = new StorageBackendRegistry(
 // builders — so a freshly provisioned optional service is picked up on the next
 // pipeline run with NO API restart. When object storage is unavailable the
 // builders are omitted and the steps stay disabled (graceful skip). The
-// runner-tuning knobs (AUTO_SUBTITLES_WRITES_S3, SCENE_DETECT_PATH) are NOT
+// runner-tuning knobs (AUTO_SUBTITLES_WRITES_S3, and for scene detection
+// SCENE_POLL_BUDGET_SECONDS paired with SCENE_URL_TTL_SECONDS) are NOT
 // activation switches and remain here.
 const storageBackedForOptionalSteps = Boolean(process.env['MINIO_URL']) || Boolean(paramStore);
 const optionalStepBuilders = storageBackedForOptionalSteps
@@ -474,12 +538,34 @@ const optionalStepBuilders = storageBackedForOptionalSteps
           instanceName,
           writesToS3: process.env['AUTO_SUBTITLES_WRITES_S3'] === 'true'
         }),
-      sceneDetector: (instanceName: string): SceneDetector =>
-        makeOscSceneDetector({
+      // Scene detection runs as an ephemeral eyevinn-ffmpeg-s3 job (issue
+      // #1192, ADR-027 D1) — NOT against an eyevinn-function-scenes instance,
+      // which cannot return cut timecodes through any documented endpoint
+      // (#797). `instanceName` therefore no longer selects the service: it stays
+      // the stack record's ACTIVATION flag for this optional step (issue #217),
+      // and retiring the field itself is #1193's job. The legacy runner
+      // (makeOscSceneDetector) and its pinned request contract are left in place
+      // for that issue to remove.
+      sceneDetector: (instanceName: string, s3: SceneDetectObjectStore): SceneDetector =>
+        makeFfmpegS3SceneDetector({
           context: oscContext,
-          getInstance,
-          instanceName,
-          path: process.env['SCENE_DETECT_PATH']
+          createJob,
+          getJob,
+          getLogsForInstance,
+          removeJob,
+          s3Endpoint: s3.endpoint,
+          s3AccessKey: s3.accessKey,
+          s3SecretKey: s3.secretKey,
+          s3Bucket: s3.bucket,
+          readCutObject: s3.readObject,
+          removeCutObject: s3.removeObject,
+          // Poll budget comes from configuration, not from the runner's own
+          // default (ADR-027 D8.2): SCENE_POLL_BUDGET_SECONDS if set, else the
+          // 25-minute default — and in either case clamped by the runner to the
+          // presigned-GET lifetime that SCENE_URL_TTL_SECONDS configures, so the
+          // two env vars cannot drift into a guaranteed mid-decode 403.
+          pollBudgetMs: configuredScenePollBudgetMs(),
+          urlTtlSeconds: sceneUrlTtlSeconds()
         })
     }
   : {};
@@ -938,6 +1024,36 @@ const thumbnailExtractor = storageAvailable
     )
   : undefined;
 
+// Waveform payloads per probed audio stream (issue #1387). One ephemeral
+// eyevinn-ffmpeg-s3 decode per audio stream, writing mono s16le PCM to
+// `s3://bucket/key` with the native S3 writer — so, like the thumbnail / re-wrap
+// / clip runners, it is a FACTORY that the route builds with the workspace's
+// object-store credentials at request time.
+//
+// OFF BY DEFAULT TWICE OVER. This factory existing only means the step CAN run:
+// `generateWaveforms` returns an empty index unless `WAVEFORM_ENABLED` is
+// exactly `true`, so no presigned URL is minted and no job is created on a
+// default deployment. `WAVEFORM_POLL_BUDGET_SECONDS` / `WAVEFORM_URL_TTL_SECONDS`
+// are runner-tuning knobs, not activation switches (ADR-027 D8.2), and the
+// runner clamps the former to 5/6 of the latter.
+const waveformStep = storageAvailable
+  ? runnerFactory(
+      (s3): WaveformStepRunner =>
+        makeOscWaveformStep({
+          context: oscContext,
+          createJob,
+          getJob,
+          getLogsForInstance,
+          removeJob,
+          s3Endpoint: s3.endpoint,
+          s3AccessKey: s3.accessKey,
+          s3SecretKey: s3.secretKey,
+          s3Bucket: s3.bucket,
+          pollBudgetMs: configuredWaveformPollBudgetMs()
+        })
+    )
+  : undefined;
+
 // Export / re-wrap (issue #19) reuses the OSC eyevinn-ffmpeg-s3 ephemeral job to
 // remux a stored object into a different container with `-c copy` (no
 // re-encode), writing the new child asset back to MinIO. Like the thumbnail
@@ -1159,6 +1275,34 @@ const encoreSpawnGatewayBackoffMs =
   Number.isFinite(encoreSpawnGatewayBackoffMsRaw) && encoreSpawnGatewayBackoffMsRaw >= 0
     ? encoreSpawnGatewayBackoffMsRaw
     : undefined;
+// Issue #1322. Two bounds on how HARD this deployment pushes the platform when
+// it scales up, both optional and both defaulted in the scaler itself
+// (DEFAULT_MAX_CONCURRENT_SPAWNS / DEFAULT_SPAWN_BACKOFF_MAX_MS):
+//   ENCORE_MAX_CONCURRENT_SPAWNS — how many spawns may be in flight at once
+//     ACROSS ALL WORKSPACES. Each spawn creates two instances, so two ingresses
+//     through the cluster's admission webhook; the per-workspace gates could not
+//     see each other, so independently ticking loops burst together.
+//   ENCORE_SPAWN_BACKOFF_MAX_MS — the ceiling the hold-off grows to. The window
+//     doubles per consecutive failed spawn and resets on the first success; the
+//     cap stops a bad afternoon from parking scale-up for hours.
+// Invalid/absent => the built-in default. Below the minimum is NOT honoured for
+// the spawn cap (a cap of 0 would stop the deployment scaling up at all).
+const encoreMaxConcurrentSpawns = resolveMaxConcurrentSpawns(
+  process.env['ENCORE_MAX_CONCURRENT_SPAWNS'],
+  (reason) =>
+    app.log.warn(
+      { reason },
+      'ENCORE_MAX_CONCURRENT_SPAWNS ignored — transcoder scale-up uses the built-in spawn cap'
+    )
+);
+const encoreSpawnBackoffMaxMsRaw = parseInt(
+  process.env['ENCORE_SPAWN_BACKOFF_MAX_MS'] || '',
+  10
+);
+const encoreSpawnBackoffMaxMs =
+  Number.isFinite(encoreSpawnBackoffMaxMsRaw) && encoreSpawnBackoffMaxMsRaw > 0
+    ? encoreSpawnBackoffMaxMsRaw
+    : undefined;
 // Bounded timeout (issue #273) for the failed-transcode reconciliation sweep: a
 // transcode still non-terminal after this long whose Encore record has been
 // garbage-collected (getJobStatus -> 404/undefined) is declared failed rather
@@ -1237,9 +1381,11 @@ const publicBaseUrl = resolvePublicBaseUrl();
 // Reuses the hardened in-cluster seam (ADR-026 C7): the resolver is opt-out
 // (ENCORE_S3_INTERNAL_ENDPOINT=off), PROBED before use and fail-soft back to the
 // stack's stored public endpoint, so the preferred
-// http://<service>.minio-minio.svc.cluster.local:8080 form (which matches the
-// `routing: INTERNAL` OSC itself models for Encore -> object store, C2) is used
-// only when it is actually reachable.
+// http://<service>.<object-store-serviceId>.svc.cluster.local:8080 form — the
+// namespace is the service the stack was provisioned on (issue #1404), which is
+// `minio-minio` for every stack provisioned before #1401 — is used only when it
+// is actually reachable. That form matches the `routing: INTERNAL` OSC itself
+// models for Encore -> object store (C2).
 //
 // Fail-soft end to end: `publishProfileIndex` never throws, and tier 2 is only
 // offered to the resolver on `ok: true`. A deployment with no provisioned object
@@ -1254,6 +1400,45 @@ const resolveProfilesObjectStoreEndpoint = makeInternalEndpointResolver({
   probeTimeoutMs: profilesObjectStoreSettings.probeTimeoutMs,
   log: app.log
 });
+
+/**
+ * The object-store service a given stack was provisioned on (issue #1404), read
+ * from that stack's own `StackConfig.objectStoreServiceId` record through
+ * `resolveObjectStoreServiceId`.
+ *
+ * Needed because `WorkspaceConnections` carries the object-store ENDPOINT and
+ * credential but not the serviceId, and the in-cluster seam needs the service to
+ * know which namespace to derive in and which catalog entry to ask about. One
+ * parameter-store read per publish, which happens at boot and on profile
+ * mutations — not on a request hot path.
+ *
+ * FAIL SOFT, like everything else on the ADR-026 publish path: no parameter
+ * store, no stack name, no stored config, or a failed read all answer with the
+ * legacy id, which is what a stack with no record resolves to anyway. A profile
+ * index must never fail to publish because the serviceId could not be read — the
+ * worst case is the pre-#1404 behaviour (the legacy namespace, which then fails
+ * its probe and falls back to the public endpoint).
+ *
+ * Contract: `ParamStore.loadStackConfig(workspaceId, name): Promise<StackConfig
+ * | undefined>` (services/param-store.ts) and `resolveObjectStoreServiceId(stack:
+ * ObjectStoreServiceIdRecord | undefined): string`
+ * (services/object-store-service-id.ts:198-212).
+ */
+const stackObjectStoreServiceId = async (
+  stackName: string | undefined
+): Promise<string> => {
+  if (!paramStore || !stackName) return LEGACY_OBJECT_STORE_SERVICE_ID;
+  try {
+    const config = await paramStore.loadStackConfig(STACK_CONFIG_NAMESPACE, stackName);
+    return resolveObjectStoreServiceId(config);
+  } catch (err) {
+    app.log.warn(
+      { err, stackName, namespace: STACK_CONFIG_NAMESPACE },
+      'could not read the stack\'s object-store service id; assuming the legacy object store for the in-cluster profiles endpoint (issue #1404)'
+    );
+    return LEGACY_OBJECT_STORE_SERVICE_ID;
+  }
+};
 // SINGLE-SCOPED by construction (issue #1207 review, BLOCKING 1). `stackName` is
 // the ONE stack this publish reads from and writes to: it keys BOTH
 // `stackResolver.resolve()` (which selects the object store the bytes land in,
@@ -1293,8 +1478,26 @@ const publishProfileIndexToObjectStore = makeStackScopedProfileIndexPublisher({
       // "no provisioned object store" case ADR-026 D2 reason 1 keeps on the
       // fallback tiers.
       objectStoreEndpoint: stackResolvedMinioEndpoint(connections),
-      resolveEndpoint: (publicEndpoint: string) =>
-        resolveProfilesObjectStoreEndpoint(publicEndpoint, connections.s3Config?.stackName),
+      resolveEndpoint: async (publicEndpoint: string) => {
+        // The object-store INSTANCE this stack's bytes live in. Its name is the
+        // stack name (every STACK_SERVICES instance is created under it), which
+        // is what `s3Config.stackName` carries — undefined on the env-override
+        // path, where there is no stack record to read.
+        const instanceName = connections.s3Config?.stackName;
+        // ...and the SERVICE that instance belongs to, from that stack's own
+        // record (issue #1404). Omitted when it is the legacy store, which is
+        // both the resolver's default and what a stack with no record resolves
+        // to — so every stack provisioned before #1403 resolves its profiles
+        // endpoint exactly as it did before this change.
+        const objectStoreServiceId = await stackObjectStoreServiceId(instanceName);
+        return objectStoreServiceId === LEGACY_OBJECT_STORE_SERVICE_ID
+          ? resolveProfilesObjectStoreEndpoint(publicEndpoint, instanceName)
+          : resolveProfilesObjectStoreEndpoint(
+              publicEndpoint,
+              instanceName,
+              objectStoreServiceId
+            );
+      },
       // Same resolution as the write target above — the profile store that
       // belongs to `stackName`, never the ambient request-scoped repository.
       listProfiles: () => connections.profiles.list()
@@ -1417,10 +1620,25 @@ async function stackRedisForAmbientStack(): Promise<IORedis | undefined> {
   return (await scalerRegistry.resolveStackRedis(stackName)).redis;
 }
 
-// Bucket names are stack-invariant (created at provision time, see provision.ts)
-// so a static default is correct for every workspace.
-const sourceBucket = process.env['MINIO_SOURCE_BUCKET'] ?? 'openvideocore-source';
-const outputBucket = process.env['MINIO_PACKAGED_BUCKET'] ?? 'openvideocore-packaged';
+// PROCESS-WIDE FALLBACK bucket names, for the env-override (single global
+// object store) path and for a request that resolves to no stack.
+//
+// NOT the per-stack truth. Since issue #1301 a stack may be bound to an
+// operator-named bucket (`sourceStorage.bucket` / `packagedStorage.bucket` with
+// `HONOUR_CUSTOM_BUCKETS` on), recorded as `StackConfig.sourceBucket` /
+// `StackConfig.packagedBucket`. Every per-stack consumer resolves THOSE:
+// `WorkspaceConnections.{sourceBucket,packagedBucket}` come from the stored
+// config (services/workspace-stack.ts), and the on-demand packager reads
+// `stackCfg.packagedBucket` below. These two constants are only the last
+// fallback when no stack config supplies one, which is why they stay
+// env-overridable (12-factor, ADR-002) rather than hard-coded.
+//
+// The defaults are the shared ones from services/custom-buckets.ts so this
+// fallback and the bucket names the provision route creates cannot drift.
+const sourceBucket =
+  process.env['MINIO_SOURCE_BUCKET'] ?? DEFAULT_SOURCE_BUCKET;
+const outputBucket =
+  process.env['MINIO_PACKAGED_BUCKET'] ?? DEFAULT_PACKAGED_BUCKET;
 
 // #1226: object storage for the transcode OUTPUT bucket of the stack the caller
 // is currently running inside. Both transcode-completion paths (the callback
@@ -1549,6 +1767,13 @@ function activateScaler(redisUrl: string): void {
   // kept only as the fallback (the platform reports `ports: []` for
   // object-store, so the PORT still comes from ENCORE_S3_INTERNAL_PORT /
   // the 8080 default).
+  //
+  // WHICH object store it addresses is per stack (issue #1404) and is NOT
+  // decided here: `resolveEncoreS3Config` resolves the spawning stack's own
+  // recorded serviceId from the config it has already loaded and passes it into
+  // this resolver per call (services/encore-s3-config.ts). One resolver instance
+  // therefore serves stacks on different object-store services, and its caches
+  // are keyed by (serviceId, instance) so two stacks cannot share an answer.
   const internalEndpointSettings = resolveInternalEndpointSettings(process.env);
   const resolveTranscoderEndpoint = makeInternalEndpointResolver({
     enabled: internalEndpointSettings.enabled,
@@ -1589,6 +1814,16 @@ function activateScaler(redisUrl: string): void {
     );
     return instance !== undefined && instance !== null;
   };
+
+  // #1218: stall bound for a silently hung encode, in milliseconds. A
+  // non-numeric or non-positive value is ignored in favour of the detector's
+  // default (DEFAULT_TRANSCODE_STALL_TIMEOUT_MS) — a misconfigured bound must
+  // never shorten to zero and start failing healthy encodes.
+  const parsedStallTimeout = Number(process.env['ENCORE_TRANSCODE_STALL_TIMEOUT_MS']);
+  const encoreTranscodeStallTimeoutMs =
+    Number.isFinite(parsedStallTimeout) && parsedStallTimeout > 0
+      ? parsedStallTimeout
+      : DEFAULT_TRANSCODE_STALL_TIMEOUT_MS;
 
   scalerRegistry = new WorkspaceEncoreScalerRegistry({
     // Process-global fallback connection (env-override single-stack / tests):
@@ -1668,6 +1903,11 @@ function activateScaler(redisUrl: string): void {
     // next tick, and hold the next create off while the platform is slow.
     spawnAdoptProbeTimeoutMs: encoreSpawnAdoptProbeTimeoutMs,
     spawnGatewayBackoffMs: encoreSpawnGatewayBackoffMs,
+    // Bound the load scale-up itself puts on the platform (issue #1322): at most
+    // this many spawns in flight across every workspace this process serves, and
+    // a hold-off that lengthens per consecutive failure up to this ceiling.
+    maxConcurrentSpawns: encoreMaxConcurrentSpawns,
+    spawnBackoffMaxMs: encoreSpawnBackoffMaxMs,
     // Point each spawned Encore instance at our own public profile index so it
     // loads the operator-managed profiles from CouchDB (issue #84).
     profilesUrl: encoreScalerProfilesUrl,
@@ -1850,6 +2090,15 @@ function activateScaler(redisUrl: string): void {
           // the message degrades to present=unknown rather than mis-attributing a
           // cause. Never gates the timeout.
           packagerPresent: probePackagerPresent,
+          // #1265: a swept run is one of the two places a packaging failure is
+          // attributed, so settle a pending DRM protection for it too —
+          // otherwise an encrypted run whose completion signal never arrives
+          // stays `drm.status='pending'` forever (ADR-008 §12). Read through the
+          // module-scoped service at CALL time: the sweep closure is built
+          // before `packaging` is constructed below. Best-effort and a no-op for
+          // every clear asset.
+          settleProtectionFailure: async (assetId, failingPackageJobId) =>
+            packaging?.settleProtectionFailure(assetId, failingPackageJobId),
           stallTimeoutMs: packageStallTimeoutMs,
           logger: {
             info: (...a: unknown[]) => app.log.info(a),
@@ -1928,7 +2177,31 @@ function activateScaler(redisUrl: string): void {
       append: (input, context) =>
         inScalerStack(context?.workspaceId, async () => logStore.append(input))
     },
-    onJobsDropped: async (drops) => {
+    // #1218: hoisted below so the stall path can converge on this EXACT
+    // handler (see settleOrRetryEncoreJobDrops).
+    onJobsDropped: (drops) => settleOrRetryEncoreJobDrops(drops)
+  });
+  encore = scalerRegistry;
+
+  // The ONE handler every detected transcode failure signal converges on.
+  //
+  // Extracted from the inline `onJobsDropped` hook above (unchanged body) by
+  // issue #1218 so the stall detector can reach the SAME path rather than grow a
+  // parallel settle/retry: a silently hung encode is raised here as a drop whose
+  // `reason` carries the synthesized stall text, and from this point on it is
+  // handled identically to the fast "Stream ends prematurely" failure (#727) —
+  // decideRetry() classifies it, re-dispatches it with backoff after cancelling
+  // the still-active prior attempt (#745, which is exactly what a frozen ffmpeg
+  // needs), or settles it terminal through settleFailedTranscode once the bound
+  // is exhausted.
+  //
+  // A function DECLARATION (hoisted within activateScaler) so the registry config
+  // above can name it without reordering that config.
+  //
+  // CONTRACT: `DroppedJob = { encoreJobId: string; reason?: string }` and
+  // `ScalerConfig.onJobsDropped?: (drops: DroppedJob[]) => Promise<void>` —
+  // src/encore-scaler/types.ts:45 / :259.
+  async function settleOrRetryEncoreJobDrops(drops: DroppedJob[]): Promise<void> {
       for (const { encoreJobId, reason } of drops) {
         await inEncoreJobStack(encoreJobId, async () => {
           try {
@@ -2103,9 +2376,7 @@ function activateScaler(redisUrl: string): void {
           }
         });
       }
-    }
-  });
-  encore = scalerRegistry;
+  }
 
   // HLS/DASH packaging (issue #9). The eyevinn-encore-packager consumes a Valkey
   // queue and writes CMAF output to the packaged MinIO bucket; we enqueue jobs
@@ -2376,6 +2647,20 @@ function activateScaler(redisUrl: string): void {
     progressWriteIntervalMs: process.env['ENCORE_PROGRESS_WRITE_INTERVAL_MS']
       ? parseInt(process.env['ENCORE_PROGRESS_WRITE_INTERVAL_MS'], 10)
       : undefined,
+    // #1218: how long an Encore job may sit on the SAME progress value before the
+    // sweep declares it stalled. A source connection dropped mid-encode can freeze
+    // ffmpeg silently — no error, Encore stays IN_PROGRESS, the job stays `running`
+    // forever and no retry fires. Unset => the detector's own 60-minute default
+    // (DEFAULT_TRANSCODE_STALL_TIMEOUT_MS), which is also what an unparseable value
+    // falls back to so a typo cannot start failing healthy encodes immediately.
+    transcodeStallTimeoutMs: encoreTranscodeStallTimeoutMs,
+    // #1218: raise a detected stall through the SAME handler the scaler's
+    // onJobsDropped uses, so it reaches decideRetry -> settleFailedTranscode
+    // exactly like the fast "Stream ends prematurely" failure (#727). The stall
+    // reason is carried on `reason` and classifies as the retryable 'transport'
+    // class (retry-policy.ts TRANSCODE_STALL_SIGNATURE), so the existing bounded
+    // retry re-dispatches the attempt instead of the job hanging forever.
+    onTranscodeStalled: (stalls) => settleOrRetryEncoreJobDrops([...stalls]),
     // #708: grace window the poller uses for the keys.jobCompletionSeen PX TTL so
     // reconcile's dropped-job diff can skip a just-completed job. Uses the SAME
     // value forwarded to the scaler loop (ENCORE_RECONCILE_GRACE_MS) so the write
@@ -2806,6 +3091,9 @@ const assetRouterOptions: Parameters<typeof assetsRouter>[1] & { prefix: string 
   sourceBucket,
   outputBucket,
   thumbnailExtractor,
+  // Waveform step (issue #1387) — flagged off by default inside the
+  // orchestrator; see the factory above.
+  waveformStep,
   rewrapRunner,
   clipRunner,
   packaging,
@@ -3572,6 +3860,23 @@ await app.register(exportDestinationsRouter, {
   storageBackendRegistry
 });
 
+// DRM configuration admin surface (issue #1296, ADR-008 §9). GET/PUT the
+// stack's NON-SECRET DRM coordinates; credentials stay operator env vars and are
+// reported only as `credentials: 'configured' | 'missing'` (ADR-008 §5.2, D5).
+//
+// Registered UNCONDITIONALLY — the routes exist on every deployment so the
+// published contract (openapi.json, and therefore the spec/route parity check,
+// issue #480) does not depend on runtime wiring. Behaviour degrades instead:
+// `DRM_ENABLED` off is 501 before any I/O (ADR-008 D9), no parameter store is
+// 501, no provisioned stack or no stored config is 404. The resolver supplies
+// WHICH stack the request addresses (ADR-008 D6: per stack, the same scoping
+// StackConfig already has).
+await app.register(drmConfigRouter, {
+  prefix: '/api/v1/drm',
+  ...(paramStore ? { paramStore } : {}),
+  stackResolver
+});
+
 // Static file serving for the web UI (issue #frontend). Files are served from
 // the public/ directory at the /ui/ prefix. The directory is intentionally
 // empty until the frontend build populates it; the plugin boots without error
@@ -3614,6 +3919,29 @@ if (routeDumpPath) {
   await app.close();
   process.exit(0);
 }
+
+// Media ID backfill (issue #1367, ADR-028) — a startup migration that is OFF by
+// default behind `MEDIA_ID_BACKFILL_ENABLED` (BACKFILL_FLAG,
+// data/media-id-backfill.ts). With the flag unset — every existing deployment —
+// `runMediaIdBackfillOnStartup` returns immediately having read and written
+// nothing. With it set to `true` it walks each provisioned workspace and assigns
+// a Media ID, in creation (ULID) order, to the assets created before minting
+// existed, using the SAME registry and counter as live minting.
+//
+// Placed AFTER app.listen and the route dump, and deliberately NOT awaited: the
+// walk is proportional to the asset count, and nothing about serving requests
+// depends on it. A create racing the migration is safe by construction — the
+// assignment never overwrites an existing Media ID (ADR-028 §6.4) — so there is
+// no reason to hold readiness. It is idempotent and resumable, so a restart
+// mid-run simply continues where it left off; a failure is logged, never fatal.
+void runMediaIdBackfillOnStartup({
+  resolver: stackResolver,
+  logger: {
+    info: (...args: unknown[]) => app.log.info({ args }, 'media-id-backfill'),
+    warn: (...args: unknown[]) => app.log.warn({ args }, 'media-id-backfill'),
+    error: (...args: unknown[]) => app.log.error({ args }, 'media-id-backfill')
+  }
+}).catch((err) => app.log.error({ err }, 'media-id-backfill: startup migration failed'));
 
 // Boot-time reachability self-check for the local Encore profiles index (#284).
 // The server is now listening and every router (incl. profilesRouter) is

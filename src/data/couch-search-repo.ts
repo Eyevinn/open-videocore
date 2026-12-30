@@ -12,11 +12,19 @@ import { type Asset, MAX_LIMIT } from './asset-repo.js';
 import { AssetDocumentSchema, fromAssetDocument } from './asset-document.js';
 import type { StoredDoc, StackCouch } from './couchdb.js';
 import type { CollectionRepository } from './collection-repo.js';
+// Media ID normalisation + the free-text Media ID term (ADR-028 §3.4/§6.7,
+// issue #1368), and the covering index the asset repository's own Media ID
+// lookup declares — imported rather than re-declared so both lookups share one
+// index and one definition of the accepted grammar.
+import { normaliseMediaId } from './media-id.js';
+import { MEDIA_ID_LOOKUP_INDEX } from './couch-asset-repo.js';
 import {
   clampPage,
   clampPageSize,
   matchesCollectionQuery,
   matchesQuery,
+  mediaIdSearchTerm,
+  sortAssetHits,
   toCollectionHit,
   type CollectionHit,
   type SearchQuery,
@@ -49,11 +57,23 @@ export class CouchSearchRepository implements SearchRepository {
     // Push structured filters into Mango; free-text is applied in-process.
     const selector = buildSelector(query);
     const docs = await couch.find(selector, { limit: MAX_LIMIT });
-    const matched = docs
+    const candidates = await withMediaIdHit(couch, query, docs);
+    const matched = candidates
       .filter((d) => d.resourceType === RESOURCE_TYPE)
       .map(fromDoc)
       .filter((a) => matchesQuery(a, query))
       .sort((a, b) => a.createdAt.localeCompare(b.createdAt) || a.id.localeCompare(b.id));
+
+    // Optional server-side sort (issue #1356). Applied in-process, after the
+    // default createdAt/id ordering above and BEFORE the page slice, for the
+    // same reason `q` is applied in-process: the candidate set is already
+    // materialised here (one `_find` capped at MAX_LIMIT), so re-ordering it
+    // needs no `sort` clause on the Mango query and therefore no new index —
+    // CouchDB requires a matching index for every field in a Mango `sort`, and
+    // `sort=duration` would need one over the nested technical-metadata field
+    // that no deployment has. A no-op returning the same array when no `sort`
+    // was requested, so the default order is unchanged.
+    const ordered = sortAssetHits(matched, query);
 
     const start = (page - 1) * pageSize;
 
@@ -75,12 +95,63 @@ export class CouchSearchRepository implements SearchRepository {
     }
 
     return {
-      assets: matched.slice(start, start + pageSize),
+      assets: ordered.slice(start, start + pageSize),
       collections: collectionHits,
       total: matched.length,
       collectionTotal,
       page
     };
+  }
+}
+
+// Guarantee the exact Media ID hit for a free-text `q` that IS a Media ID
+// (issue #1368), then hand the union to the shared in-process matcher.
+//
+// Why this is needed: `q` is NOT pushed down (see buildSelector's #345 note), so
+// the candidate set above is the first MAX_LIMIT documents of the workspace.
+// Past that horizon a free-text term silently misses — tolerable for a substring
+// search, NOT tolerable for an identifier lookup, which must either find the one
+// asset or honestly say it does not exist. So when `q` normalises to a complete
+// Media ID we additionally resolve it with an exact `$eq` on the top-level
+// `mediaId` mirror (toDoc, couch-asset-repo.ts) and merge the document in,
+// de-duplicated by `_id`. One extra `_find` with `limit: 1`, only for a term
+// that is a Media ID, and the shared `matchesQuery` still decides the match — so
+// every other filter in the query still applies to the merged document.
+//
+// The explicit `mediaId` filter needs none of this: buildSelector pushes it down
+// as its own `$eq`, so the database returns the single document directly.
+async function withMediaIdHit(
+  couch: StackCouch,
+  query: SearchQuery,
+  docs: StoredDoc[]
+): Promise<StoredDoc[]> {
+  const term = mediaIdSearchTerm(query.q);
+  if (!term || docs.some((d) => String(d['mediaId'] ?? '') === term)) {
+    return docs;
+  }
+  await declareMediaIdIndexBestEffort(couch);
+  const extra = await couch.find(
+    { resourceType: RESOURCE_TYPE, mediaId: { $eq: term } },
+    { limit: 1 }
+  );
+  if (extra.length === 0) {
+    return docs;
+  }
+  const seen = new Set(docs.map((d) => d._id));
+  return [...docs, ...extra.filter((d) => !seen.has(d._id))];
+}
+
+// Declare the Media ID covering index, best effort — never fails a search. The
+// equality `_find` above works without it; a database whose runtime credential
+// cannot write design documents simply stays unindexed, the same contract
+// couch-pipeline-repo.ts:289 and CouchAssetRepository.getByMediaId declare under.
+// The SAME MangoIndexDef the asset repository uses, so the two lookups share one
+// index rather than creating a second over identical fields.
+async function declareMediaIdIndexBestEffort(couch: StackCouch): Promise<void> {
+  try {
+    await couch.ensureIndex(MEDIA_ID_LOOKUP_INDEX);
+  } catch {
+    // Swallowed on purpose: an equality query needs no index.
   }
 }
 
@@ -95,9 +166,17 @@ function buildSelector(query: SearchQuery): Record<string, unknown> {
   // tag / mimeType query (and any query combined with one). Instead we fetch the
   // workspace-partitioned asset set and let the shared in-process `matchesQuery`
   // filter on the RECONSTRUCTED Asset (fromDoc -> fromAssetDocument reads the
-  // `descriptive` namespace), which is exactly how couch-asset-repo.search()
-  // already resolves name/description — keeping the two search endpoints in
-  // lockstep and the projection replayable from asset state alone.
+  // `descriptive` namespace), the same reconstructed shape
+  // couch-asset-repo.search() filters on — which keeps the projection
+  // replayable from asset state alone.
+  //
+  // The two endpoints are NOT in lockstep on the free-text rule itself (issue
+  // #1406): `matchesQuery` folds accents through search-repo.ts foldForSearch
+  // (all combining marks except the ring/diaeresis spelling `å ä ö`), while
+  // couch-asset-repo.search() — the deprecated `GET /api/v1/assets/search`
+  // alias — still does a plain lower-cased substring match over the raw stored
+  // strings. They agree for an all-ASCII query (test/search-parity.test.ts);
+  // for an accented one only the canonical endpoint matches accent-insensitively.
   // TAMS address lookup (issue #168, epic #116). The persisted document carries
   // the machine-derived addressing under the four-namespace `structural.tams`
   // block (asset-document.ts: structural.tams.flowIds[] / .timerange). Push both
@@ -130,6 +209,43 @@ function buildSelector(query: SearchQuery): Record<string, unknown> {
   // semantics remain identical to the in-memory backend.
   if (query.status) {
     selector['state'] = query.status;
+  }
+  // Media ID exact-equality filter (ADR-028 D9/§6.7, issue #1368) IS pushed
+  // down: `mediaId` is the top-level mirror `toDoc()` writes beside `slug`
+  // (couch-asset-repo.ts), so this addresses a field that genuinely exists on
+  // the stored document — it does not repeat the #345 mistake. `$eq` matches the
+  // `structural.tams.timerange` form above and is exact and case-sensitive,
+  // which is why the route normalises to canonical upper case first
+  // (normaliseMediaId). The in-process matchesQuery pass re-checks it, so the
+  // in-memory and CouchDB backends agree.
+  //
+  // Caveat inherited from the mirror (couch-asset-repo.ts): a document written
+  // before the mirror existed carries no `mediaId` key, so this filter cannot
+  // find an un-backfilled asset — which is exactly what ADR-028 D10's backfill
+  // is for.
+  if (query.mediaId) {
+    const canonical = normaliseMediaId(query.mediaId);
+    if (canonical) {
+      selector['mediaId'] = { $eq: canonical };
+    }
+  }
+  // Creator filter (issue #1371) IS pushed down, for the same reason `state` and
+  // `administrative.createdAt` are: it addresses a field that genuinely exists on
+  // the stored document — `administrative.createdBy.id` (`CreatedBySchema` under
+  // `AssetDocumentSchema.administrative.createdBy`, asset-document.ts) — so it
+  // does not repeat the #345 mistake of selecting on a top-level mirror that was
+  // never written. `$in` expresses the OR over the requested ids in ONE selector;
+  // it is exact and case-sensitive, matching the `mediaId`/timerange `$eq`
+  // push-downs, because an identifier lookup must not answer with a near miss.
+  //
+  // It also gives the null-creator rule for free: CouchDB's condition operators
+  // require the field to EXIST in the document, so an asset with no recorded
+  // creator (no `administrative.createdBy` block at all — every pre-#1369
+  // document, and every asset created on a path that records none) is not
+  // selected. The in-process `matchesQuery` pass re-checks the same rule via
+  // `matchesCreatedBy`, so the CouchDB and in-memory backends agree.
+  if (query.createdBy && query.createdBy.length > 0) {
+    selector['administrative.createdBy.id'] = { $in: [...query.createdBy] };
   }
   if (query.createdFrom !== undefined || query.createdTo !== undefined) {
     const range: Record<string, string> = {};

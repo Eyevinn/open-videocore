@@ -32,6 +32,7 @@ import {
   SUBTITLE_FORMATS,
   defaultStorageTiering,
   type Asset,
+  type AssetDrm,
   type AssetReviewState,
   type AssetSourceMethod,
   type AssetStatus,
@@ -41,6 +42,15 @@ import {
   type StorageTier,
   type StorageTiering
 } from './asset-repo.js';
+import {
+  DRM_ERROR_CODES,
+  DRM_STATUSES,
+  DRM_SYSTEM_ID_PATTERN,
+  PRESERVED_DRM,
+  PROTECTION_SCHEMES,
+  TRACK_TYPE_GROUPS,
+  drmEnabled
+} from '../types/drm.js';
 
 export const ASSET_SCHEMA_VERSION = 1;
 
@@ -93,6 +103,20 @@ export const ThumbnailSchema = z.object({
 });
 export type DocThumbnail = z.infer<typeof ThumbnailSchema>;
 
+// Scaled variant of a thumbnail (issue #1303), persisted beside — never inside
+// — `thumbnails` so the full-size list and its index meaning are untouched.
+// Only written when the extraction ran with `THUMBNAIL_MULTI_SIZE=true`; the
+// whole array is optional, so documents written before #1303 (field absent)
+// still deserialize unchanged and no schemaVersion bump is required.
+export const ThumbnailSizeSchema = z.object({
+  // The `thumbnails[].objectKey` this variant was derived from.
+  fullObjectKey: z.string(),
+  variant: z.enum(['small', 'medium']),
+  width: z.number(),
+  objectKey: z.string()
+});
+export type DocThumbnailSize = z.infer<typeof ThumbnailSizeSchema>;
+
 export const ProvenanceEntrySchema = z.object({
   at: z.string(),
   by: z.enum(PROVENANCE_ACTORS),
@@ -140,6 +164,74 @@ const SceneDetectionSchema = z.object({
   sceneCount: z.number().default(0),
   detectedAt: z.string()
 });
+
+// ---------------------------------------------------------------------------
+// DRM protection state (ADR-008 §8, issue #1259).
+//
+// Pipeline-derived, so it is held under the `structural` namespace next to
+// `packagedOutput` / `packagingError` (ADR-008 D7) and surfaced flat on the
+// domain `Asset` as `drm`. The whole block is OPTIONAL on the document, so every
+// asset document written before #1259 (field absent) still deserializes — no
+// schemaVersion bump is required and all v1 documents remain valid (the
+// reviewState / packagedOutput optional-field precedent).
+//
+// NO KEY MATERIAL (ADR-008 D4): `keyIds` carries key IDENTIFIERS only. There is
+// deliberately no `key`, no `iv` and no byte array anywhere in this schema, so a
+// content key cannot reach CouchDB even if a caller tries to hand one over —
+// Zod strips the unknown member on parse.
+//
+// Validation is tight where the ADR fixes a vocabulary (status, scheme, track
+// groups and errorCode are enums, and a system id must match the CPIX
+// `cpix:UUIDType` pattern, so a document carrying an out-of-vocabulary value is
+// REJECTED rather than silently read back) and permissive only where the value
+// is provider-supplied free text (`error`).
+// A DRM system id: the registered common-encryption UUID CPIX carries in
+// `DRMSystem@systemId`, validated against the `cpix:UUIDType` pattern from the
+// CPIX 2.3 schema (see `DRM_SYSTEM_ID_PATTERN`, src/types/drm.ts, which cites
+// cpix.xsd:6-10 / :114). Never a product name — CLAUDE.md rule 1, ADR-008 §5.3.
+const DrmSystemIdSchema = z
+  .string()
+  .regex(DRM_SYSTEM_ID_PATTERN, 'must be a common-encryption system id (UUID)');
+
+// A provider-supplied service URL (licence endpoint, application certificate).
+// Shape-validated as an absolute URL so a relative path or a stray free-text
+// value cannot be persisted and later handed to a player, but NOT restricted to
+// https: the `clearkey-dev` adapter (ADR-008 D1) is a local development key
+// source and legitimately serves over http on localhost. Transport security for
+// the real path is enforced where the call is made (ADR-008 G2: CPIX/SPEKE over
+// HTTPS), not by the persistence schema.
+const DrmServiceUrlSchema = z.string().url();
+
+const AssetDrmKeyIdSchema = z.object({
+  trackGroup: z.enum(TRACK_TYPE_GROUPS),
+  // The key IDENTIFIER (a UUID from the key provider). Never the key itself.
+  keyId: z.string()
+});
+
+export const AssetDrmSchema = z.object({
+  status: z.enum(DRM_STATUSES),
+  providerId: z.string(),
+  scheme: z.enum(PROTECTION_SCHEMES),
+  systems: z.array(DrmSystemIdSchema),
+  keyIds: z.array(AssetDrmKeyIdSchema),
+  // Per-system licence service URL, partial: a provider may supply URLs for a
+  // subset of the requested systems.
+  licenceUrls: z.record(DrmSystemIdSchema, DrmServiceUrlSchema).optional(),
+  certificateUrl: DrmServiceUrlSchema.optional(),
+  requestedAt: z.string(),
+  protectedAt: z.string().optional(),
+  // Already redacted/truncated upstream (ADR-008 §10) — provider error bodies
+  // are never echoed verbatim.
+  error: z.string().optional(),
+  errorCode: z.enum(DRM_ERROR_CODES).optional(),
+  // The `package` Job id the protection run was enqueued under (issue #1265
+  // review): the correlation that lets the packager callbacks settle ONLY the
+  // run that carried encryption. An identifier of ours, not provider data, and
+  // optional like every other member added after #1259 — a block persisted
+  // before it stays valid.
+  packageJobId: z.string().optional()
+});
+export type DocAssetDrm = z.infer<typeof AssetDrmSchema>;
 
 const StatusTransitionSchema = z.object({
   at: z.string(),
@@ -285,6 +377,30 @@ export type DocStorageTiering = z.infer<typeof StorageTieringSchema>;
 // Asset document (the four-namespace aggregate root)
 // ---------------------------------------------------------------------------
 
+// Per-tag provenance entry (issue #1360). Mirrors the `TagProvenance` type in
+// asset-repo.ts: `addedBy` is the acting principal (null when none was
+// resolvable, including for tags that predate this field) and `addedAt` is an
+// ISO-8601 instant (null when the attach time is unknown).
+export const TagProvenanceSchema = z.object({
+  addedBy: z.string().nullable(),
+  addedAt: z.string().nullable()
+});
+export type DocTagProvenance = z.infer<typeof TagProvenanceSchema>;
+
+// Who created the asset (issue #1369). Mirrors the `CreatedBy` type in
+// asset-repo.ts: `id` is the acting principal recorded at creation time and is
+// REQUIRED whenever the block exists at all; `name` is an OPTIONAL display label
+// that is simply absent when none was supplied. "No creator recorded" is
+// expressed by the WHOLE BLOCK being absent (see administrative.createdBy
+// below), never by a present block with an empty id — so there is exactly one
+// representation of the unknown case and it is the one every pre-#1369 document
+// already has.
+export const CreatedBySchema = z.object({
+  id: z.string().min(1),
+  name: z.string().optional()
+});
+export type DocCreatedBy = z.infer<typeof CreatedBySchema>;
+
 export const AssetDocumentSchema = z.object({
   _id: z.string(), // ULID
   _rev: z.string().optional(), // CouchDB MVCC token
@@ -299,6 +415,17 @@ export const AssetDocumentSchema = z.object({
     slug: z.string().optional(),
     description: z.string().optional(),
     tags: z.array(z.string()).default([]),
+    // Per-tag provenance (issue #1360), keyed by tag value. `tags` above stays
+    // the source of truth for membership; this map only annotates it.
+    //
+    // BACKWARD COMPATIBILITY (no data migration): the field is OPTIONAL, so
+    // every document written before #1360 still parses — it simply has no map,
+    // and `fromAssetDocument` maps that to `tagProvenance: undefined`, which
+    // reads as `{ addedBy: null, addedAt: null }` per tag. Both members are
+    // nullable for the same reason, so a tag attached by an unidentifiable
+    // actor is storable without fabricating one. `schemaVersion` is therefore
+    // NOT bumped: this is a purely additive, optional field.
+    tagProvenance: z.record(TagProvenanceSchema).optional(),
     language: z.string().optional(),
     custom: z.record(z.unknown()).default({})
   }),
@@ -318,6 +445,19 @@ export const AssetDocumentSchema = z.object({
   administrative: z.object({
     createdAt: z.string(),
     updatedAt: z.string(),
+    // WHO created the asset (issue #1369), recorded once at creation time and
+    // immutable afterwards. It sits here beside `createdAt` — the WHEN of the
+    // same event — because it is system-owned provenance (ADR-005
+    // `administrative`), NOT editorial content a caller may patch under
+    // `descriptive`.
+    //
+    // BACKWARD COMPATIBILITY (no data migration, no schemaVersion bump): the
+    // field is OPTIONAL, so every document written before #1369 still parses —
+    // it simply carries no block, and `fromAssetDocument` maps that to
+    // `createdBy: null`, which is what the read contract publishes. The same
+    // absence is written for an asset created on a path with no resolvable
+    // principal, so "legacy" and "unattributable" are one byte-identical shape.
+    createdBy: CreatedBySchema.optional(),
     source: z.object({
       method: z.enum(ASSET_SOURCE_METHODS),
       originUri: z.string().optional()
@@ -351,7 +491,15 @@ export const AssetDocumentSchema = z.object({
     // before #1097 (field absent) still deserialize; no schemaVersion bump is
     // required, all v1 documents remain valid, and an absent value keeps the
     // previous first-listed-stack resolution.
-    stackName: z.string().optional()
+    stackName: z.string().optional(),
+    // Media ID (ADR-028 D7, issue #1366): the short, human-quotable permanent
+    // identifier `<CODE>-<NUMBER>`, minted by the repository on create. SYSTEM-OWNED
+    // provenance, so it sits here beside `externalIdentifiers` and `stackName` and
+    // NOT under user-writable `descriptive` where `slug` lives — a caller must not
+    // be able to change it through the editorial patch path. Optional so documents
+    // written before #1366 (field absent) still deserialize; no schemaVersion bump
+    // is required and all v1 documents remain valid.
+    mediaId: z.string().optional()
   }),
 
   structural: z
@@ -372,7 +520,20 @@ export const AssetDocumentSchema = z.object({
           masterDashKey: z.string().optional()
         })
         .optional(),
+      // The packaged output no longer describes the asset's current renditions
+      // (issue #1290): a re-encode succeeded, `renditions` was rewritten, and no
+      // new package followed — so `manifests` / `packagedOutput` above still
+      // describe the PREVIOUS encode. Pipeline-derived, so it belongs here under
+      // `structural` beside the two fields it qualifies, NOT under editorial
+      // `descriptive` (ADR-005 writer provenance). Optional, only ever persisted
+      // as `true`, so documents written before #1290 (field absent) still
+      // deserialize as not-stale — no schemaVersion bump required.
+      packagedOutputStale: z.boolean().optional(),
       thumbnails: z.array(ThumbnailSchema).optional(),
+      // Scaled thumbnail variants (issue #1303). Optional and only ever written
+      // non-empty, so pre-#1303 documents and every flag-off extraction leave
+      // the field absent.
+      thumbnailSizes: z.array(ThumbnailSizeSchema).optional(),
       collections: z.array(z.string()).default([]),
       derivedFrom: z.string().nullable().optional(),
       // Version-chain linkage (issue #118), DISTINCT from `derivedFrom` (which
@@ -382,6 +543,13 @@ export const AssetDocumentSchema = z.object({
       versionOf: z.string().nullable().optional(),
       versionGroupId: z.string().nullable().optional(),
       packagingError: z.string().optional(),
+      // DRM protection state of the packaged output (ADR-008 §8/D7, issue
+      // #1259). Lives here beside `packagedOutput` / `packagingError` because it
+      // is pipeline-derived — NOT under user-writable `descriptive`. Optional so
+      // documents written before #1259 (field absent) still deserialize, and
+      // never written at all while `DRM_ENABLED` is off (ADR-008 D9) — so no
+      // schemaVersion bump is required. Key identifiers only, never keys (D4).
+      drm: AssetDrmSchema.optional(),
       // Last auto-subtitles generation failure (issue #114). Optional so
       // documents written before #114 (field absent) still deserialize — no
       // schemaVersion bump required.
@@ -508,6 +676,13 @@ export function toAssetDocument(
       slug: asset.slug,
       description: asset.description,
       tags: asset.tags ?? [],
+      // Per-tag provenance (issue #1360). Written only when there is something
+      // to write, so an asset with no provenance round-trips with the field
+      // ABSENT — byte-identical to a pre-#1360 document.
+      tagProvenance:
+        asset.tagProvenance && Object.keys(asset.tagProvenance).length > 0
+          ? asset.tagProvenance
+          : undefined,
       custom: (asset.metadata as Record<string, unknown>) ?? {}
     },
     technical: technicalFromAsset(asset),
@@ -562,6 +737,23 @@ export function toAssetDocument(
   if (asset.stackName) {
     doc.administrative.stackName = asset.stackName;
   }
+  // Media ID (issue #1366). Only persisted when the asset actually carries one,
+  // so pre-#1366 assets round-trip with the field absent (back-compat), mirroring
+  // the externalIdentifiers / stackName pattern above.
+  if (asset.mediaId) {
+    doc.administrative.mediaId = asset.mediaId;
+  }
+  // Immutable creator (issue #1369). Written ONLY when a creator was actually
+  // recorded, so an asset with none (`null`/`undefined`) round-trips with the
+  // field ABSENT — byte-identical to a pre-#1369 document — and the two unknown
+  // states cannot diverge in storage. `name` is likewise written only when
+  // present, so "no display name" is absence rather than an empty string.
+  if (asset.createdBy && asset.createdBy.id) {
+    doc.administrative.createdBy =
+      asset.createdBy.name !== undefined
+        ? { id: asset.createdBy.id, name: asset.createdBy.name }
+        : { id: asset.createdBy.id };
+  }
   if (asset.objectKey) {
     doc.administrative.storage = {
       bucket: opts.storageBucket ?? '',
@@ -597,6 +789,35 @@ export function toAssetDocument(
       masterDashKey: asset.packagedOutput.masterDashKey
     };
   }
+  // Packaged-output staleness (issue #1290). Only persisted when the asset is
+  // actually stale, so a not-stale asset round-trips with the field absent —
+  // absence is the not-stale state, exactly as for pre-#1290 documents.
+  if (asset.packagedOutputStale) {
+    doc.structural.packagedOutputStale = true;
+  }
+  // DRM protection state (ADR-008 §8, issue #1259). TWO gates, both required:
+  //   1. `drmEnabled()` — with `DRM_ENABLED` off (the default, ADR-008 D9) the
+  //      slot is never written, whatever the in-memory asset happens to carry,
+  //      so a flag-off document is byte-identical to a pre-#1259 one.
+  //   2. the asset actually carries a block — so an asset that never requested
+  //      protection round-trips with the field absent (back-compat), exactly as
+  //      for `packagedOutput`.
+  if (drmEnabled()) {
+    if (asset.drm) {
+      doc.structural.drm = drmToDoc(asset.drm);
+    }
+  } else if (asset[PRESERVED_DRM]) {
+    // Flag OFF but the document we were built from already held a block: write
+    // it back verbatim instead of dropping it. Every CouchDB write seam is
+    // `toDoc(patch(fromDoc(current)))` with no merge of the prior body
+    // (couch-asset-repo.ts), so without this an unrelated write — a rename, a
+    // thumbnail, a status change — would permanently delete key identifiers,
+    // licence URLs and `protectedAt`. The kill switch stops the feature; it
+    // must not destroy state (ADR-008 D9). Nothing NEW is ever written with the
+    // flag off: `asset.drm` is still ignored, and an asset that never had a
+    // persisted block still round-trips with the field absent.
+    doc.structural.drm = drmToDoc(asset[PRESERVED_DRM]);
+  }
   if (asset.subtitlesError) {
     doc.structural.subtitlesError = asset.subtitlesError;
   }
@@ -612,6 +833,11 @@ export function toAssetDocument(
   }
   if (asset.thumbnails && asset.thumbnails.length > 0) {
     doc.structural.thumbnails = asset.thumbnails.map((objectKey) => ({ objectKey }));
+  }
+  // Scaled variants (issue #1303). Only persisted when non-empty, so an asset
+  // extracted with the flag off is byte-identical to a pre-#1303 document.
+  if (asset.thumbnailSizes && asset.thumbnailSizes.length > 0) {
+    doc.structural.thumbnailSizes = asset.thumbnailSizes;
   }
   if (asset.audioTracks && asset.audioTracks.length > 0) {
     doc.structural.editorialAudio = asset.audioTracks;
@@ -652,6 +878,61 @@ export function toAssetDocument(
   return doc;
 }
 
+// Map the flat domain `AssetDrm` onto its persisted `structural.drm` block
+// (ADR-008 §8, issue #1259) and back. Both directions copy field by field —
+// never a spread of the caller's object — so:
+//   - only CONTRACTED members are persisted: any extra member a caller smuggled
+//     onto the object (above all a content key, ADR-008 D4) is dropped here as
+//     well as by the Zod parse, not relied on either one alone;
+//   - the nested `keyIds` entries and the `licenceUrls` map are COPIED, so the
+//     stored document and the returned asset never share a reference with the
+//     caller (the `clone()` discipline in pipeline-repo.ts);
+//   - optional members ABSENT on the input stay absent on the output (the
+//     conditional-spread convention used for `statusHistory[].reason` above),
+//     so a document carries no `"protectedAt": undefined`-style keys and the
+//     round-trip is value-identical rather than merely toEqual-identical.
+function drmToDoc(drm: AssetDrm): DocAssetDrm {
+  return {
+    status: drm.status,
+    providerId: drm.providerId,
+    scheme: drm.scheme,
+    systems: [...drm.systems],
+    keyIds: drm.keyIds.map((k) => ({ trackGroup: k.trackGroup, keyId: k.keyId })),
+    requestedAt: drm.requestedAt,
+    ...(drm.licenceUrls !== undefined ? { licenceUrls: { ...drm.licenceUrls } } : {}),
+    ...(drm.certificateUrl !== undefined ? { certificateUrl: drm.certificateUrl } : {}),
+    ...(drm.protectedAt !== undefined ? { protectedAt: drm.protectedAt } : {}),
+    ...(drm.error !== undefined ? { error: drm.error } : {}),
+    ...(drm.errorCode !== undefined ? { errorCode: drm.errorCode } : {}),
+    ...(drm.packageJobId !== undefined ? { packageJobId: drm.packageJobId } : {})
+  };
+}
+
+// Read a persisted `structural.drm` block back onto the flat domain type. An
+// absent block maps to `undefined` (never a partial object), so an asset that
+// never requested protection — and EVERY asset while `DRM_ENABLED` is off, which
+// is enforced at the call site in `fromAssetDocument` — stays clean, mirroring
+// how `packagedOutput` reads back.
+function drmFromDoc(block: DocAssetDrm | undefined): AssetDrm | undefined {
+  if (!block) {
+    return undefined;
+  }
+  return {
+    status: block.status,
+    providerId: block.providerId,
+    scheme: block.scheme,
+    systems: [...block.systems],
+    keyIds: block.keyIds.map((k) => ({ trackGroup: k.trackGroup, keyId: k.keyId })),
+    requestedAt: block.requestedAt,
+    ...(block.licenceUrls !== undefined ? { licenceUrls: { ...block.licenceUrls } } : {}),
+    ...(block.certificateUrl !== undefined ? { certificateUrl: block.certificateUrl } : {}),
+    ...(block.protectedAt !== undefined ? { protectedAt: block.protectedAt } : {}),
+    ...(block.error !== undefined ? { error: block.error } : {}),
+    ...(block.errorCode !== undefined ? { errorCode: block.errorCode } : {}),
+    ...(block.packageJobId !== undefined ? { packageJobId: block.packageJobId } : {})
+  };
+}
+
 // True when a tiering state carries anything other than the all-`hot`,
 // nothing-rehydrating default: any byte class on `archive`, or a rehydrate in
 // flight. Used to decide whether the block is worth persisting (back-compat).
@@ -686,6 +967,9 @@ export function fromAssetDocument(doc: AssetDocument): Asset {
       ? { hls: doc.structural.manifests.hls, dash: doc.structural.manifests.dash }
       : undefined;
   const thumbnails = doc.structural?.thumbnails?.map((t) => t.objectKey);
+  // issue #1303: absent / empty maps back to undefined so the flat type stays
+  // clean for every asset that never ran multi-size extraction.
+  const thumbnailSizes = doc.structural?.thumbnailSizes;
   const renditions = doc.structural?.renditions;
   const collections = doc.structural?.collections;
   const derivedFrom = doc.structural?.derivedFrom ?? undefined;
@@ -747,6 +1031,24 @@ export function fromAssetDocument(doc: AssetDocument): Asset {
           masterDashKey: doc.structural.packagedOutput.masterDashKey
         }
       : undefined,
+    // Packaged-output staleness (issue #1290). Read back only when the stored
+    // document says `true`; anything else (absent, or an explicit `false`
+    // written by an older/foreign writer) maps to undefined so the flat type
+    // carries one representation of not-stale.
+    packagedOutputStale: doc.structural?.packagedOutputStale === true ? true : undefined,
+    // DRM protection state (ADR-008 §8, issue #1259). Gated on `drmEnabled()`
+    // as well as on the block's presence: with `DRM_ENABLED` off (ADR-008 D9) a
+    // block left in the document by an earlier flag-on run is NOT read back, so
+    // nothing DRM-related can reach a response while the feature is off.
+    drm: drmEnabled() ? drmFromDoc(doc.structural?.drm) : undefined,
+    // ...but it is not LOST either: with the flag off, a block already in the
+    // document is parked on the symbol-keyed preservation carrier so the next
+    // write puts it back unchanged (see `PRESERVED_DRM`, src/types/drm.ts, and
+    // the write gate in `toAssetDocument`). Absent from the object entirely
+    // when the flag is on or when there is nothing persisted to preserve.
+    ...(!drmEnabled() && doc.structural?.drm
+      ? { [PRESERVED_DRM]: drmFromDoc(doc.structural.drm) as AssetDrm }
+      : {}),
     subtitlesError: doc.structural?.subtitlesError,
     // Scene-detection metadata (issue #115). Absent structural.sceneDetection
     // maps to `undefined` (never detected) rather than `null`; the flat type
@@ -761,11 +1063,19 @@ export function fromAssetDocument(doc: AssetDocument): Asset {
     sceneDetectionError: doc.structural?.sceneDetectionError,
     renditions: renditions && renditions.length > 0 ? renditions : undefined,
     thumbnails: thumbnails && thumbnails.length > 0 ? thumbnails : undefined,
+    thumbnailSizes: thumbnailSizes && thumbnailSizes.length > 0 ? thumbnailSizes : undefined,
     metadata:
       doc.descriptive.custom && Object.keys(doc.descriptive.custom).length > 0
         ? doc.descriptive.custom
         : undefined,
     tags: doc.descriptive.tags && doc.descriptive.tags.length > 0 ? doc.descriptive.tags : undefined,
+    // Per-tag provenance (issue #1360). Absent (pre-#1360 document) or empty
+    // both map to undefined, which `tagProvenanceFor()` reads as
+    // `{ addedBy: null, addedAt: null }` for each tag — no migration needed.
+    tagProvenance:
+      doc.descriptive.tagProvenance && Object.keys(doc.descriptive.tagProvenance).length > 0
+        ? doc.descriptive.tagProvenance
+        : undefined,
     audioTracks: doc.structural?.editorialAudio,
     subtitleTracks: doc.structural?.editorialSubtitles,
     // TAMS addressing (issue #165). Absent block / empty arrays map back to
@@ -793,6 +1103,19 @@ export function fromAssetDocument(doc: AssetDocument): Asset {
     // Durable stack identity (issue #1097). Absent on pre-#1097 documents, which
     // read back as undefined and keep the first-listed-stack behaviour.
     stackName: doc.administrative.stackName,
+    // Media ID (issue #1366). Absent on pre-#1366 documents, which read back as
+    // undefined — the documented legacy case until the backfill runs.
+    mediaId: doc.administrative.mediaId,
+    // Immutable creator (issue #1369). An absent block — every pre-#1369
+    // document, and every asset created with no resolvable principal — reads
+    // back as the CONCRETE `null` the API publishes, rather than `undefined`,
+    // so no read path has to distinguish "legacy" from "none" and nothing fails
+    // on a legacy asset.
+    createdBy: doc.administrative.createdBy
+      ? doc.administrative.createdBy.name !== undefined
+        ? { id: doc.administrative.createdBy.id, name: doc.administrative.createdBy.name }
+        : { id: doc.administrative.createdBy.id }
+      : null,
     createdAt: doc.administrative.createdAt,
     updatedAt: doc.administrative.updatedAt
   };

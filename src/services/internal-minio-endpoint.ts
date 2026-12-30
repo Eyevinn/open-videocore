@@ -46,10 +46,32 @@
 //
 // The instance name the SDK call needs is already stored: the stack config
 // carries `services: { serviceId, instanceName }[]`
-// (src/services/param-store.ts), and the object-store serviceId is
-// OBJECT_STORE_SERVICE_ID (src/services/stack.ts STACK_SERVICES). The caller
-// (services/encore-s3-config.ts) reads it from the config it has already
-// loaded, so this costs no extra parameter-store round trip.
+// (src/services/param-store.ts), and the object-store serviceId is the one THAT
+// STACK was provisioned on — `resolveObjectStoreServiceId(stackConfig)`
+// (src/services/object-store-service-id.ts), not a deployment constant (issue
+// #1404, part of #1401). The caller (services/encore-s3-config.ts) reads both
+// from the config it has already loaded, so this costs no extra parameter-store
+// round trip.
+//
+// PER-STACK OBJECT STORE (issue #1404)
+//
+// Until #1401 there was exactly one object-store service, so the serviceId, the
+// Kubernetes namespace and the second label of the public host were all one
+// compile-time constant. They are now per stack: every function here that needs
+// the service takes it as an OPTIONAL argument defaulting to
+// `resolveObjectStoreServiceId(undefined)` — i.e. the legacy id — so a caller
+// that passes nothing behaves exactly as this module did before, and a caller
+// that knows its stack's recorded id addresses THAT service's namespace, host
+// and catalog entry instead.
+//
+// The namespace is still the serviceId (`objectStoreNamespaceFor`): on the
+// platform an instance's namespace is named after the service it is an instance
+// of, which is the same verified rule that made OBJECT_STORE_NAMESPACE an alias
+// of the legacy serviceId. Nothing service-SPECIFIC about the second object
+// store is assumed here — in particular the liveness path below is the one
+// verified for the legacy store, so an in-cluster candidate for another store
+// is adopted only if it answers that probe, and otherwise falls soft to the
+// public endpoint exactly as an unreachable cluster does.
 //
 // FALLBACK: derivation from the stored PUBLIC endpoint. Two distinct cases make
 // this necessary, so it is kept rather than deleted:
@@ -68,7 +90,10 @@
 //      deriving the host from the public endpoint instead of giving up.
 //
 // The derivation itself, verified against the live prod-se cluster, read-only,
-// 2026-09-29 (recorded in issue #991's "Verified" section):
+// 2026-09-29 (recorded in issue #991's "Verified" section). It was verified for
+// the legacy object store; the SHAPE is the platform's instance-naming rule, so
+// #1404 parameterises the namespace by the stack's object-store serviceId and
+// leaves everything else exactly as verified:
 //   - an object-store instance is a ClusterIP Service `<service>` in the
 //     namespace named after its serviceId, `minio-minio`; Service port `http`
 //     8080 -> container 8080 (the S3 API; the Deployment sets PORT=8080).
@@ -146,9 +171,15 @@
 //     fallback derives from, and `StackConfig.services: { serviceId: string;
 //     instanceName: string }[]` — where the caller finds the instance name for
 //     the SDK call (src/services/param-store.ts:52-95).
-//   - Object-store serviceId `OBJECT_STORE_SERVICE_ID = 'minio-minio'`
-//     (src/services/stack.ts, the single source of truth STACK_SERVICES is
-//     built from).
+//   - Per-stack object-store serviceId (issue #1404):
+//     `resolveObjectStoreServiceId(stack: ObjectStoreServiceIdRecord |
+//     undefined): string` with the typed no-stack overload
+//     `resolveObjectStoreServiceId(undefined): typeof
+//     LEGACY_OBJECT_STORE_SERVICE_ID`, `ObjectStoreServiceIdRecord = {
+//     objectStoreServiceId?: string }` and `LEGACY_OBJECT_STORE_SERVICE_ID =
+//     'minio-minio'` — src/services/object-store-service-id.ts:174-212, :89.
+//     `OBJECT_STORE_SERVICE_ID` (src/services/stack.ts) is the deprecated alias
+//     of that legacy id and is no longer read here.
 //   - `EncoreS3Config = { endpoint, accessKeyId, secretAccessKey, region? }`
 //     (src/encore-scaler/types.ts:24-29) — `endpoint` is the field the spawn
 //     body's `s3Endpoint` is taken from (src/encore-scaler/instance-pool.ts:369).
@@ -167,14 +198,30 @@
 //     `FetchLike` probe seam mirrors `services/profiles-reachability.ts`.
 
 import { getInternalEndpoint, type Context, type InternalEndpointInfo } from '@osaas/client-core';
-import { OBJECT_STORE_SERVICE_ID } from './stack.js';
+import { resolveObjectStoreServiceId } from './object-store-service-id.js';
 
-// Kubernetes namespace every provisioned object-store instance lives in, and
-// the second DNS label of its public host. On the platform an instance's
-// namespace is named after its serviceId, so this IS OBJECT_STORE_SERVICE_ID —
-// re-exported under a name that says which role it plays here, from the single
-// source of truth in services/stack.ts rather than a second literal.
-export const OBJECT_STORE_NAMESPACE = OBJECT_STORE_SERVICE_ID;
+// Kubernetes namespace a provisioned object-store instance lives in, and the
+// second DNS label of its public host, for a stack built on a GIVEN object-store
+// service. On the platform an instance's namespace is named after its serviceId,
+// so this is the identity function — it exists so every call site says which
+// role the value plays here and so the rule is stated (and changed) in one
+// place rather than at four string concatenations.
+//
+// Defaults to the legacy id, so a caller that does not know (or does not have) a
+// stack's recorded serviceId gets exactly the pre-#1404 namespace.
+export function objectStoreNamespaceFor(
+  objectStoreServiceId: string = resolveObjectStoreServiceId(undefined)
+): string {
+  return objectStoreServiceId;
+}
+
+// Namespace of the LEGACY object store — the one every stack provisioned before
+// #1401 runs in, and the default this module falls back to. Kept as a named
+// constant because it is also the namespace a stack with no recorded serviceId
+// resolves to (resolveObjectStoreServiceId's documented absence rule), and the
+// typed no-stack overload keeps its narrow literal type rather than widening to
+// `string`.
+export const OBJECT_STORE_NAMESPACE = resolveObjectStoreServiceId(undefined);
 
 // Service port that maps to the S3 API container port (see the header: port 80
 // on the same Service is a dead `proxy` port — do not use it). Used when the
@@ -225,17 +272,26 @@ export type InternalEndpointDerivation =
   | { kind: 'not-derivable'; reason: string };
 
 /**
- * Derive `http://<service>.minio-minio.svc.cluster.local:<port>` from a stack's
- * PUBLIC object-store endpoint. Pure and side-effect free — reachability is the
- * probe's job, not this function's.
+ * Derive `http://<service>.<object-store-namespace>.svc.cluster.local:<port>`
+ * from a stack's PUBLIC object-store endpoint. Pure and side-effect free —
+ * reachability is the probe's job, not this function's.
  *
- * Only a host whose first two labels are `<service>.minio-minio` is rewritten,
- * so a bring-your-own or local-dev endpoint is never touched.
+ * Only a host whose first two labels are `<service>.<namespace>` for the stack's
+ * OWN object-store service is rewritten, so a bring-your-own or local-dev
+ * endpoint is never touched — and neither is a host that belongs to a DIFFERENT
+ * object-store service than the one the stack records (issue #1404): rewriting
+ * that would address another service's namespace, which is the silent mis-route
+ * resolveObjectStoreServiceId exists to prevent.
+ *
+ * `objectStoreServiceId` defaults to the legacy id, so the two-argument calls
+ * that existed before #1404 derive exactly the host they always did.
  */
 export function deriveInternalEndpoint(
   publicEndpoint: string,
-  port: number = DEFAULT_INTERNAL_PORT
+  port: number = DEFAULT_INTERNAL_PORT,
+  objectStoreServiceId?: string
 ): InternalEndpointDerivation {
+  const objectStoreNamespace = objectStoreNamespaceFor(objectStoreServiceId);
   let hostname: string;
   try {
     hostname = new URL(publicEndpoint).hostname.toLowerCase();
@@ -256,10 +312,10 @@ export function deriveInternalEndpoint(
   }
   const service = labels[0] ?? '';
   const namespace = labels[1];
-  if (namespace !== OBJECT_STORE_NAMESPACE) {
+  if (namespace !== objectStoreNamespace) {
     return {
       kind: 'not-derivable',
-      reason: `second host label is "${namespace}", not "${OBJECT_STORE_NAMESPACE}"`
+      reason: `second host label is "${namespace}", not "${objectStoreNamespace}"`
     };
   }
   if (!DNS_1035_LABEL.test(service)) {
@@ -270,7 +326,7 @@ export function deriveInternalEndpoint(
   }
   return {
     kind: 'derived',
-    endpoint: `http://${service}.${OBJECT_STORE_NAMESPACE}${INTERNAL_SUFFIX}:${port}`
+    endpoint: `http://${service}.${objectStoreNamespace}${INTERNAL_SUFFIX}:${port}`
   };
 }
 
@@ -284,8 +340,16 @@ export function deriveInternalEndpoint(
 // deriving the host. The return type is the SDK's own `InternalEndpointInfo`
 // (@osaas/client-core lib/core.d.ts:130-136), so this seam cannot drift from
 // the contract without a type error.
+//
+// `objectStoreServiceId` (issue #1404) is the service the INSTANCE BEING LOOKED
+// UP belongs to — OSC resolves an instance by (serviceId, name), so an instance
+// name alone is not an address once a deployment has two object-store services.
+// Optional, and the resolver forwards it ONLY when the caller supplied a
+// per-stack id, so a legacy call stays the single-argument call it has always
+// been.
 export type InternalEndpointLookup = (
-  instanceName: string
+  instanceName: string,
+  objectStoreServiceId?: string
 ) => Promise<InternalEndpointInfo | undefined>;
 
 // The subset of the SDK's `getInternalEndpoint` signature this module uses,
@@ -311,6 +375,15 @@ export type GetInternalEndpointFn = (
  * Fail-soft by construction: the SDK throws when the instance or its
  * `internalEndpoint` link is missing (lib/core.js `getInstanceLink`), and this
  * turns every such failure into `undefined`.
+ *
+ * WHICH SERVICE IS ASKED (issue #1404), most specific first:
+ *   1. the per-CALL `objectStoreServiceId` — the serviceId the STACK whose
+ *      instance this is records, resolved by the caller through
+ *      `resolveObjectStoreServiceId(stackConfig)`. A per-stack FACT, so it wins;
+ *   2. the construction-time `serviceId` option, for a caller that pins one;
+ *   3. the legacy id, which is what a stack with no record resolves to.
+ * Both the access token and the lookup use the SAME value — a token minted for
+ * one service does not authorise a lookup against another.
  */
 export function makeOscInternalEndpointLookup(opts: {
   oscContext: Context;
@@ -318,9 +391,11 @@ export function makeOscInternalEndpointLookup(opts: {
   getInternalEndpointImpl?: GetInternalEndpointFn;
   log?: InternalEndpointLogger;
 }): InternalEndpointLookup {
-  const serviceId = opts.serviceId ?? OBJECT_STORE_SERVICE_ID;
+  const defaultServiceId =
+    opts.serviceId ?? resolveObjectStoreServiceId(undefined);
   const impl = opts.getInternalEndpointImpl ?? (getInternalEndpoint as GetInternalEndpointFn);
-  return async (instanceName) => {
+  return async (instanceName, objectStoreServiceId) => {
+    const serviceId = objectStoreServiceId ?? defaultServiceId;
     try {
       const token = await opts.oscContext.getServiceAccessToken(serviceId);
       return await impl(opts.oscContext, serviceId, instanceName, token);
@@ -430,9 +505,18 @@ export type InternalEndpointLogger = {
 // without it the resolver falls back to deriving the host from the public
 // endpoint — which is also what happens for a stack config old enough not to
 // carry a `services[]` entry for the object store.
+//
+// `objectStoreServiceId` (issue #1404) is the OBJECT-STORE SERVICE that stack
+// was provisioned on, which the caller resolves from the same stack config with
+// `resolveObjectStoreServiceId(stackConfig)`. It decides both the namespace the
+// in-cluster host is derived in and the service the platform lookup addresses.
+// OMITTED means "the legacy store", which is also exactly what a stack with no
+// recorded serviceId resolves to — so every pre-#1404 call site keeps its
+// behaviour, byte for byte, including the shape of the call it makes.
 export type EncoreEndpointResolver = (
   publicEndpoint: string,
-  instanceName?: string
+  instanceName?: string,
+  objectStoreServiceId?: string
 ) => Promise<string>;
 
 export type InternalEndpointResolverOptions = {
@@ -525,19 +609,29 @@ export function makeInternalEndpointResolver(
     }
   };
 
-  // Cache of the PLATFORM lookup, keyed by instance name, so a scale-up burst
-  // costs one `getInternalEndpoint` call rather than one per spawn. Holds the
-  // built URL (or undefined when the platform could not answer) with the same
-  // positive/negative TTLs as the probe.
+  // Cache of the PLATFORM lookup, keyed by the object-store service AND the
+  // instance name, so a scale-up burst costs one `getInternalEndpoint` call
+  // rather than one per spawn. Holds the built URL (or undefined when the
+  // platform could not answer) with the same positive/negative TTLs as the
+  // probe.
+  //
+  // The serviceId is part of the key (issue #1404) because an instance is only
+  // addressable as (serviceId, name): two stacks on two different object-store
+  // services may carry the same instance name, and a name-only key would serve
+  // one stack the other's in-cluster address.
   const lookupCache = new Map<string, { endpoint: string | undefined; expiresAt: number }>();
   const lookupInFlight = new Map<string, Promise<string | undefined>>();
   const lookup = opts.lookup;
 
-  const lookupOnce = async (instanceName: string): Promise<string | undefined> => {
-    const cached = lookupCache.get(instanceName);
+  const lookupOnce = async (
+    instanceName: string,
+    objectStoreServiceId: string | undefined
+  ): Promise<string | undefined> => {
+    const key = `${objectStoreNamespaceFor(objectStoreServiceId)}/${instanceName}`;
+    const cached = lookupCache.get(key);
     if (cached && cached.expiresAt > now()) return cached.endpoint;
 
-    const existing = lookupInFlight.get(instanceName);
+    const existing = lookupInFlight.get(key);
     if (existing) return existing;
 
     const pending = (async () => {
@@ -546,30 +640,42 @@ export function makeInternalEndpointResolver(
         // The lookup contract says it resolves undefined rather than throwing;
         // this guard means a custom lookup that breaks that contract still
         // fails soft to derivation.
-        endpoint = internalEndpointFromInfo(await lookup?.(instanceName), port);
+        //
+        // The serviceId is forwarded ONLY when this call carried one: a caller
+        // with no per-stack id means "the legacy store", which is the lookup's
+        // own default, so omitting it keeps the pre-#1404 single-argument call
+        // unchanged rather than passing a redundant argument.
+        const info =
+          objectStoreServiceId === undefined
+            ? await lookup?.(instanceName)
+            : await lookup?.(instanceName, objectStoreServiceId);
+        endpoint = internalEndpointFromInfo(info, port);
       } catch {
         endpoint = undefined;
       }
-      lookupCache.set(instanceName, {
+      lookupCache.set(key, {
         endpoint,
         expiresAt: now() + (endpoint ? positiveTtlMs : negativeTtlMs)
       });
       return endpoint;
     })();
-    lookupInFlight.set(instanceName, pending);
+    lookupInFlight.set(key, pending);
     try {
       return await pending;
     } finally {
-      lookupInFlight.delete(instanceName);
+      lookupInFlight.delete(key);
     }
   };
 
-  return async (publicEndpoint, instanceName) => {
+  return async (publicEndpoint, instanceName, objectStoreServiceId) => {
     if (!opts.enabled) return publicEndpoint;
 
     // An endpoint that is ALREADY in-cluster is left alone — an operator may
     // have pinned one deliberately, and there is nothing to resolve.
-    if (deriveInternalEndpoint(publicEndpoint, port).kind === 'already-internal') {
+    if (
+      deriveInternalEndpoint(publicEndpoint, port, objectStoreServiceId).kind ===
+      'already-internal'
+    ) {
       return publicEndpoint;
     }
 
@@ -579,7 +685,7 @@ export function makeInternalEndpointResolver(
     let candidate: string | undefined;
     let source: CandidateSource = 'platform';
     if (lookup && instanceName) {
-      candidate = await lookupOnce(instanceName);
+      candidate = await lookupOnce(instanceName, objectStoreServiceId);
     }
 
     // FALLBACK: derive the host from the stored public endpoint. Reached when
@@ -587,7 +693,7 @@ export function makeInternalEndpointResolver(
     // platform could not answer for this instance.
     if (!candidate) {
       source = 'derived';
-      const derivation = deriveInternalEndpoint(publicEndpoint, port);
+      const derivation = deriveInternalEndpoint(publicEndpoint, port, objectStoreServiceId);
       if (derivation.kind === 'not-derivable') {
         opts.log.warn(
           { publicEndpoint, instanceName, reason: derivation.reason },

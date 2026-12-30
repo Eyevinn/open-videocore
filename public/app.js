@@ -39,7 +39,9 @@ import { copyableIdCellHtml, slugCellHtml, wireCopyIdButtons } from './copy-id.j
 // Running-build indicator (issue #828). Reads the build identity of the live
 // deployment from GET /health and renders it in the header. Contract grounding
 // for the /health `build` object lives in public/build-info.js.
-import { initBuildIndicator } from './build-info.js';
+// HEALTH_PATH is re-used by the watch-folder availability read (issue #871) so
+// the root-relative, un-prefixed /health path is spelled once in the UI.
+import { initBuildIndicator, HEALTH_PATH } from './build-info.js';
 // Shared detail-panel primitives (issue #963): the collapsed "Raw" disclosure
 // that holds the full server record, and the copyable field value built on the
 // copy-id.js control. Factored out because the pipeline-execution detail view
@@ -2569,6 +2571,31 @@ async function renderAssetsTab(container) {
   // selection, which is the state its controls render as disabled.
   let bulkBar = null;
 
+  // Host for a row action's PERSISTENT outcome notice (issue #933's
+  // `.msg-unrecoverable`, reached from the row-level Restore below). It is a
+  // sibling of the table, not a cell inside it, for two reasons: the table
+  // rebuilds its own `tbody` on every reload, which would wipe a notice mounted
+  // there; and a terminal outcome has to outlive the row it is about — a purged
+  // asset leaves the list entirely on the next read. Placed directly after the
+  // header so it reads BEFORE the table it refers to (DOM order == reading
+  // order); the notice itself carries role="alert" (WCAG 2.1 AA 4.1.3).
+  const rowActionMsg = document.createElement('div');
+  rowActionMsg.id = 'assets-row-action-msg';
+  rowActionMsg.className = 'assets-row-action-msg';
+  main.appendChild(rowActionMsg);
+
+  // The live row control for `assetId`, or null when that row is not on screen.
+  // Matched by walking `dataset.id` rather than building a selector, so an id
+  // this client did not author never has to be CSS-escaped.
+  const rowRestoreControl = function (assetId) {
+    if (!assetsTable || !assetsTable.el) return null;
+    const btns = assetsTable.el.querySelectorAll('.asset-restore-btn');
+    for (let i = 0; i < btns.length; i++) {
+      if (btns[i].dataset.id === assetId) return btns[i];
+    }
+    return null;
+  };
+
   assetsTable = createAssetsTable({
     apiFetch,
     renderBadge,
@@ -2758,6 +2785,102 @@ async function renderAssetsTab(container) {
         reportActionFailure(err, {
           action: 'Re-drive metadata extraction',
           detail: 'Asset ' + id + ' is unchanged.',
+        });
+        return false;
+      }
+    },
+    onRestore: async function (id, name) {
+      // Restore an archived asset straight from its row (issue #836). The row
+      // only renders this control when `status === 'archived'`, and this is the
+      // single route out of that terminal state.
+      //
+      // Contract, verified in this tree (CLAUDE.md rule 7) — identical to the
+      // detail panel's #btn-restore-asset control:
+      //   openapi.json .paths["/api/v1/assets/{id}/restore"] — the only key is
+      //   `post`; `responses` keys are exactly 200 / 404 / 410; the single
+      //   parameter is path `id` (string, required); there is NO requestBody.
+      //   Source: src/routes/assets.ts:8058-8103 (`app.post('/:id/restore')`,
+      //   schema `{ 200: assetSchema, 404: errorSchema, 410: errorSchema }`
+      //   :8063), mounted under `/api/v1/assets`.
+      //   200 — the FULL updated asset: `status` has flipped out of `archived`
+      //         to `ready` (its pre-archive status when that was `ready`) or
+      //         otherwise `failed` (`restoreTargetStatus`). A `true` return
+      //         reloads the table so the row shows the new status.
+      //   404 — unknown id OR not currently archived (indistinguishable, gap
+      //         G1). The row's `id` is the ULID the handler needs: restore does
+      //         NOT resolve a slug (it passes the raw param to `repo.restore`).
+      //         `reply.code(404).send({ error: 'not_found' })`, assets.ts:8080.
+      //   410 — already purged (tombstone): permanent, not a retry.
+      //         `reply.code(410).send({ error: 'gone', message: 'asset has been
+      //         purged' })`, assets.ts:8075, reached when
+      //         `repo.getState(id).kind === 'tombstone'` (assets.ts:8072-8077).
+      //
+      // RETURN VALUE == "reload the table". The table reloads unless this
+      // resolves `false` (public/assets-table.js:1732-1746), so `false` means
+      // strictly "the row on screen is still accurate". Every outcome below that
+      // proves the row is STALE therefore resolves `true` — the reload is how the
+      // row stops lying, and (for the 410) how the control disappears for good.
+      const label = nameOrFallback(name, 'this asset');
+      // Clear the previous row-action outcome before starting a new one, exactly
+      // as the detail panel clears #action-msg on each click: a terminal notice
+      // about an earlier asset must not sit next to this asset's result.
+      rowActionMsg.innerHTML = '';
+      try {
+        await apiFetch('/assets/' + encodeURIComponent(id) + '/restore', {
+          method: 'POST',
+        });
+        return true;
+      } catch (err) {
+        if (isPurgedGone(err)) {
+          // 410: the retention sweep tombstoned the asset, so restore can never
+          // succeed — the same terminal outcome the detail panel renders at
+          // #btn-restore-asset (issue #933). Mirrored here deliberately, down to
+          // the two parts styling alone cannot carry:
+          //   * NOT reportActionFailure. That is this app's one signal for "the
+          //     action failed", and every refusal it humanizes ends in "try
+          //     again" (ACTION_FAILURE_REASON_COPY) — the single instruction a
+          //     tombstone can never satisfy. The shared `.msg-unrecoverable`
+          //     notice states the outcome as final instead, and persists (no 6s
+          //     auto-dismiss) because this outcome never changes.
+          //   * The Restore control is REMOVED, not disabled. A greyed-out button
+          //     reads as "not right now"; there is no "right now" for a purged
+          //     asset, so the affordance goes away entirely.
+          renderPurgedUnrecoverable(rowActionMsg, {
+            id: 'row-restore-gone-notice',
+            subject: quotedOrEmpty(name, id),
+            serverMessage: err.message,
+            retire: [rowRestoreControl(id)],
+          });
+          // Reload (NOT `false`): a tombstone is no longer a listed asset, so
+          // this row is stale and the reload is what retires it for good — the
+          // same assetsTable.reload() the detail panel's 410 path issues. The
+          // `true` return IS that reload (assets-table.js:1741-1746), which also
+          // means the table never re-enables the button this path just removed.
+          return true;
+        }
+        if (err && err.status === 404) {
+          // 404: the API has nothing to restore — either this id is unknown or
+          // the asset is no longer archived (gap G1, the same body for both). The
+          // outcome is retryable in class, so it is reported the ordinary way,
+          // but the ROW IS KNOWN-STALE: it is still offering Restore for a
+          // lifecycle state the API says it is not in. So this reloads, for the
+          // same reason onRename reloads on 404 (above) and the detail panel
+          // re-reads on 404.
+          reportActionFailure(err, {
+            action: 'Restore asset',
+            detail:
+              '"' + label + '" was not restored — the API reports nothing to ' +
+              'restore, so either it is no longer archived or the id is ' +
+              'unknown. The list has been re-read from the API.',
+          });
+          return true;
+        }
+        // 401/403 from the auth gate, a 5xx, or a transport failure: nothing
+        // changed server-side as far as this client can tell, so the row stays
+        // as it is (no reload) and the control comes back for a retry.
+        reportActionFailure(err, {
+          action: 'Restore asset',
+          detail: '"' + label + '" was not restored. Nothing has changed.',
         });
         return false;
       }
@@ -7874,8 +7997,211 @@ async function renderStorageTab(container) {
   await loadBuckets();
 }
 
+// ─── Watch-folder availability (issue #871) ──────────────────────────────────
+// Why this reads /health and not the per-bucket route:
+//
+// GET /storage/buckets/{bucket}/watch-folder (src/routes/storage.ts:642, 200 body
+// `watchFolderBucketSchema` at src/routes/storage.ts:125 => { enabled, running,
+// bucket }) reports only whether the watcher is pointed at THIS bucket. On a
+// deployment with no watch-folder service at all it still answers 200 with
+// { enabled: false, running: false } — indistinguishable from a configured but
+// idle one. Rendering an active toggle off that reading means the only way to
+// learn the feature is unavailable is to press it and read the 501
+// `not_configured` (src/routes/storage.ts:678-682).
+//
+// The deployment-level signal lives on GET /health — the only `get` under the
+// `/health` path in openapi.json, handler `healthRouter` in src/routes/health.ts,
+// 200 body `healthResponseSchema` (src/routes/health.ts:96). Its
+// `ingest.watchFolder` member is `ingestMethodSchema` (src/routes/health.ts:36-41):
+//     { available: boolean, reason?: 'no-storage-endpoint' | 'not-enabled'
+//                                   | 'missing-storage-endpoint' }
+// `reason` is present only when `available` is false, and the three values are
+// classified by `watchFolderMethod` in src/services/ingest-availability.ts.
+//
+// The reasons are deliberately NOT flattened to "unavailable", because only ONE
+// of them means the control cannot work:
+//
+//   'not-enabled'              WATCH_FOLDER_ENABLED is not 'true'. Both wiring
+//                              paths in src/main.ts are gated on that same flag
+//                              — the env-override instance (src/main.ts:3145
+//                              `envMinioClient && watchFolderEnabled()`) and the
+//                              parameter-store rewire (`wireWatchFolderFromStack`,
+//                              src/main.ts:3178, first line
+//                              `if (!watchFolderEnabled() || watchFolderFromEnv)
+//                              return;`). So with the flag off `currentWatchFolder()`
+//                              (src/routes/storage.ts:275) is undefined for every
+//                              stack and the toggle route can only answer 501.
+//                              Stack-INDEPENDENT: safe to suppress on.
+//
+//   'missing-storage-endpoint' derived from `hasEnvMinio` alone — main.ts passes
+//                              `hasEnvMinio: Boolean(process.env['MINIO_URL'])`
+//                              into the health router (src/main.ts:383-386) and
+//                              `watchFolderMethod` (ingest-availability.ts) reports
+//                              this whenever the flag is on but that variable is
+//                              unset. The watch-folder is nevertheless FULLY
+//                              FUNCTIONAL on the parameter-store path:
+//                              `wireWatchFolderFromStack()` reconciles one watcher
+//                              per provisioned stack (src/services/watch-folder-wiring.ts,
+//                              issue #1099) and rebinds the shared `watchFolder`
+//                              that `currentWatchFolder()` reads, so the per-bucket
+//                              status and toggle routes (src/routes/storage.ts:651,
+//                              671) work with no MINIO_URL at all. Suppressing here
+//                              would render a permanently dead control on every
+//                              stack-provisioned deployment. Advisory only.
+//
+//   'no-storage-endpoint'      not reachable for the watch-folder member today
+//                              (`watchFolderMethod` returns only the two above),
+//                              kept so this map stays in step with the
+//                              `IngestUnavailableReason` enum. Advisory only.
+const WATCH_FOLDER_UNAVAILABLE_COPY = Object.freeze({
+  'not-enabled':
+    'Watch-folder ingest is switched off on this deployment: the WATCH_FOLDER_ENABLED ' +
+    'flag is not set to "true". That is a configuration flag — set it and restart the ' +
+    'API to offer watch-folder ingest.',
+  'missing-storage-endpoint':
+    'Watch-folder ingest is switched on, but this deployment has no deployment-wide ' +
+    'object storage endpoint, so the watcher is bound to each provisioned stack’s ' +
+    'own source bucket instead. The toggle still works on a stack-provisioned ' +
+    'deployment; if no stack is provisioned there is nothing to watch — that is a ' +
+    'provisioning gap, not something to switch on.',
+  'no-storage-endpoint':
+    'This deployment reports no object storage endpoint at all, so there may be no ' +
+    'bucket to watch. That is a provisioning gap — configure object storage, or ' +
+    'provision a stack, before relying on watch-folder ingest.',
+});
+
+// Shown when /health says unavailable but carries a reason this UI does not know
+// — a value added to the enum after this build. An unknown reason is NOT treated
+// as fatal (we cannot tell whether it is stack-dependent), so the text says what
+// was reported and leaves the control in place with the 501 as the backstop.
+const WATCH_FOLDER_UNAVAILABLE_FALLBACK =
+  'Watch-folder ingest is reported as unavailable on this deployment, for a reason this ' +
+  'page does not recognise. The toggle may still work; if it answers "not configured", ' +
+  'watch-folder ingest is not wired up here.';
+
+// The ONE reason that justifies hiding the control: see the table above. Held as
+// a set so a future stack-independent reason is a one-line addition.
+const WATCH_FOLDER_FATAL_REASONS = Object.freeze(['not-enabled']);
+
+// True only when /health reports a reason that holds for every stack. Anything
+// else — available, unreadable, or a stack-dependent/unknown reason — leaves the
+// toggle offered.
+function watchFolderSuppressed(availability) {
+  return Boolean(
+    availability &&
+      availability.available === false &&
+      WATCH_FOLDER_FATAL_REASONS.includes(availability.reason)
+  );
+}
+
+function watchFolderUnavailableText(reason) {
+  return (reason && WATCH_FOLDER_UNAVAILABLE_COPY[reason]) || WATCH_FOLDER_UNAVAILABLE_FALLBACK;
+}
+
+// Read `ingest.watchFolder` from /health. Resolves with that object, or null on
+// ANY failure (unreachable, non-2xx, unparseable, missing/!boolean `available`).
+// Null means "cannot tell" and the caller then behaves exactly as before this
+// change — fail-open, same discipline as loadOptionalStepAvailability (#790):
+// an unreadable signal must never hide a control that does work. /health is
+// unauthenticated and NOT under the /api/v1 prefix (src/main.ts:380), so this
+// goes through plain fetch rather than apiFetch.
+async function fetchWatchFolderAvailability() {
+  if (typeof fetch !== 'function') return null;
+  try {
+    const res = await fetch(window.location.origin + HEALTH_PATH, { cache: 'no-store' });
+    if (!res || !res.ok) return null;
+    const health = await res.json();
+    const wf = health && health.ingest && health.ingest.watchFolder;
+    if (!wf || typeof wf.available !== 'boolean') return null;
+    return wf;
+  } catch (_) {
+    return null;
+  }
+}
+
+// Deployment-level configuration cannot change without an API restart (both
+// signals behind `ingest.watchFolder` are read from process env / boot wiring),
+// so one read per page load is enough — the toggle re-renders on every bucket
+// open and after every toggle click, and each of those used to cost a /health
+// round trip. Memoised at module level; a FAILED read is deliberately not cached
+// so a transient /health blip does not pin the page to "cannot tell" forever.
+// The on-click 501 remains the backstop for configuration that changes under a
+// long-lived tab.
+let watchFolderAvailabilityPromise = null;
+
+function watchFolderAvailabilityOnce() {
+  if (!watchFolderAvailabilityPromise) {
+    watchFolderAvailabilityPromise = fetchWatchFolderAvailability().then(function(wf) {
+      if (wf === null) watchFolderAvailabilityPromise = null;
+      return wf;
+    });
+  }
+  return watchFolderAvailabilityPromise;
+}
+
+// Drop the memo. Exported for tests, which drive several deployment shapes
+// through the one module instance.
+function resetWatchFolderAvailabilityCache() {
+  watchFolderAvailabilityPromise = null;
+}
+
+// The id is shared by the suppressed state and the advisory note so the
+// aria-describedby wiring is identical in both, and only one such note can exist
+// in the panel at a time.
+const WATCH_FOLDER_NOTE_ID = 'storage-watch-folder-unavailable';
+
+// A persistent explanatory line. Not showMsg() — that self-removes after 6s, and
+// the explanation has to stay as long as the control it explains.
+function watchFolderNoteEl(text) {
+  const note = document.createElement('div');
+  note.id = WATCH_FOLDER_NOTE_ID;
+  note.className = 'mt8 text-muted';
+  note.style.fontSize = '12px';
+  note.textContent = text;
+  return note;
+}
+
+// The suppressed state: a disabled control plus the line saying why. Used only
+// for a stack-independent reason (WATCH_FOLDER_FATAL_REASONS). The state is
+// carried by `disabled` + the "(unavailable)" word, never by colour alone
+// (WCAG 1.4.1), and the note is tied to the button with aria-describedby so it
+// is announced on focus (WCAG 1.3.1).
+function renderWatchFolderUnavailable(wfEl, reason) {
+  const text = watchFolderUnavailableText(reason);
+
+  const btn = document.createElement('button');
+  btn.type = 'button';
+  btn.className = 'btn-sm';
+  btn.disabled = true;
+  btn.textContent = '▶ Enable watch folder (unavailable)';
+  btn.title = text;
+  btn.setAttribute('aria-describedby', WATCH_FOLDER_NOTE_ID);
+
+  wfEl.appendChild(btn);
+  wfEl.appendChild(watchFolderNoteEl(text));
+}
+
 async function renderWatchFolderToggle(wfEl, bucket) {
   wfEl.innerHTML = '';
+
+  // Deployment-level availability first (issue #871). Suppress ONLY on a
+  // stack-independent reason — the opt-in flag being off. A deployment with no
+  // deployment-wide storage endpoint still runs a watcher per provisioned stack
+  // (see WATCH_FOLDER_UNAVAILABLE_COPY above), so for every other reason the
+  // live toggle is rendered as before and the reported reason is shown as an
+  // advisory line beneath it. The on-click 501 path below stays the backstop for
+  // configuration that changes between this render and the click.
+  const availability = await watchFolderAvailabilityOnce();
+  if (watchFolderSuppressed(availability)) {
+    renderWatchFolderUnavailable(wfEl, availability.reason);
+    return;
+  }
+  // Advisory first, so the caveat is present even when the per-bucket status
+  // read below fails.
+  if (availability && availability.available === false) {
+    wfEl.appendChild(watchFolderNoteEl(watchFolderUnavailableText(availability.reason)));
+  }
+
   let status;
   try {
     status = await apiFetch('/storage/buckets/' + encodeURIComponent(bucket) + '/watch-folder');
@@ -7890,6 +8216,11 @@ async function renderWatchFolderToggle(wfEl, bucket) {
   btn.className = 'btn-sm';
   const active = status.enabled && status.running;
   btn.textContent = active ? '⏹ Disable watch folder' : '▶ Enable watch folder';
+  // Tie the advisory line (if any) to the control, so a screen reader hears the
+  // caveat on focus rather than only when reading past the button (WCAG 1.3.1).
+  if (wfEl.querySelector('#' + WATCH_FOLDER_NOTE_ID)) {
+    btn.setAttribute('aria-describedby', WATCH_FOLDER_NOTE_ID);
+  }
   btn.addEventListener('click', async function() {
     btn.disabled = true;
     try {
@@ -10696,6 +11027,23 @@ export {
   // retention window wired) — see formatRetentionRemaining's own comment for
   // the exact contract citations.
   formatRetentionRemaining,
+  // Watch-folder toggle suppression on deployments where the service is not
+  // configured (issue #871). Exported so a DOM test can drive the REAL renderer
+  // — the same code path openBucketBrowser uses — against a stubbed /health, and
+  // assert that an unavailable reading disables the control, explains itself, and
+  // issues no per-bucket request. The copy map and formatter are exported too so
+  // the three reasons can be pinned without a round trip.
+  renderWatchFolderToggle,
+  fetchWatchFolderAvailability,
+  watchFolderUnavailableText,
+  WATCH_FOLDER_UNAVAILABLE_COPY,
+  WATCH_FOLDER_UNAVAILABLE_FALLBACK,
+  // The suppression predicate and the reason set it reads, exported so the ONE
+  // stack-independent reason can be pinned directly, and the memo reset so a
+  // test can drive several deployment shapes through one module instance.
+  watchFolderSuppressed,
+  WATCH_FOLDER_FATAL_REASONS,
+  resetWatchFolderAvailabilityCache,
 };
 
 // ─── Boot ────────────────────────────────────────────────────────────────────

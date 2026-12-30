@@ -35,6 +35,7 @@ import type {
   UpdateAssetInput,
   ListOptions,
   ListResult,
+  MediaIdAssignment,
   Asset
 } from './asset-repo.js';
 import type {
@@ -115,6 +116,22 @@ export class PerWorkspaceAssetRepository implements AssetRepository {
   }
   async getByExternalId(namespace: string, id: string): Promise<Asset | undefined> {
     return (await this.repo()).getByExternalId(namespace, id);
+  }
+  // Media ID lookup (ADR-028 §6.6, issue #1368). Resolved against the stack this
+  // request belongs to, so the lookup can only ever reach the caller's own
+  // workspace database — the same scoping every other method here inherits.
+  async getByMediaId(mediaId: string): Promise<Asset | undefined> {
+    return (await this.repo()).getByMediaId(mediaId);
+  }
+  // Media ID backfill write seam (ADR-028, issue #1367). Resolved against the
+  // stack this call belongs to, so the registry and counter it mints from are
+  // that workspace's — the same scoping every other method here inherits. The
+  // backfill driver (data/media-id-backfill.ts) runs OUTSIDE a request and
+  // therefore holds a per-stack repository directly rather than going through
+  // this wrapper's ambient-context resolution; this delegate exists so the
+  // facade still satisfies AssetRepository in full.
+  async assignMediaIdIfMissing(id: string): Promise<MediaIdAssignment> {
+    return (await this.repo()).assignMediaIdIfMissing(id);
   }
   async attachExternalId(id: string, input: AttachExternalIdInput): Promise<Asset | undefined> {
     return (await this.repo()).attachExternalId(id, input);

@@ -18,6 +18,7 @@ import {
   clampPageSize,
   matchesCollectionQuery,
   matchesQuery,
+  sortAssetHits,
   toCollectionHit,
   type CollectionHit,
   type SearchQuery,
@@ -38,6 +39,11 @@ export class InMemorySearchRepository implements SearchRepository {
     const pageSize = clampPageSize(query.pageSize);
     const { items } = await this.assets.list({ limit: MAX_LIMIT });
     const matched = items.filter((a) => matchesQuery(a, query));
+    // Optional server-side sort (issue #1356), applied to the whole matched set
+    // BEFORE the page slice so page 2 continues page 1. A no-op returning the
+    // same array when no `sort` was requested, so the default order is exactly
+    // what it was before.
+    const ordered = sortAssetHits(matched, query);
     const start = (page - 1) * pageSize;
 
     let collectionHits: CollectionHit[] = [];
@@ -52,7 +58,7 @@ export class InMemorySearchRepository implements SearchRepository {
     }
 
     return {
-      assets: matched.slice(start, start + pageSize),
+      assets: ordered.slice(start, start + pageSize),
       collections: collectionHits,
       total: matched.length,
       collectionTotal,

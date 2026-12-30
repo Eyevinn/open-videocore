@@ -6,16 +6,26 @@
 // using Mango queries (see couch-search-repo.ts). Both apply the workspace
 // partition so a query can only ever reach the caller's own assets.
 
-import type { Asset, AssetStatus } from './asset-repo.js';
+// Creator read accessor (issue #1369) — the SAME helper the asset read contract
+// uses, imported rather than reading `asset.createdBy` by hand so the filter and
+// the published `createdBy` member agree about what an asset's creator IS
+// (including folding the in-memory `undefined` onto `null`).
+// CONTRACT: `createdByFor(asset): CreatedBy | null`, src/data/asset-repo.ts.
+import { createdByFor, type Asset, type AssetStatus } from './asset-repo.js';
 import type { Collection } from './collection-repo.js';
 import { withinCreatedRange } from './created-range.js';
 import { isAcceptedUploadContentType, normaliseContentType } from './media-types.js';
+// Media ID normalisation (ADR-028 §3.4, issue #1368) — the SAME definition the
+// `/api/v1/assets/by-media-id/{mediaId}` resolver route uses, so an identifier
+// accepted by the lookup is accepted by search on identical terms.
+import { normaliseMediaId } from './media-id.js';
 
 export const DEFAULT_PAGE_SIZE = 20;
 export const MAX_PAGE_SIZE = 100;
 
 export interface SearchQuery {
-  // Free-text query matched against name/description (case-insensitive).
+  // Free-text query matched against name/description (case-insensitive, and
+  // accent-insensitive except for `å ä ö` — see foldForSearch, issue #1406).
   q?: string;
   // Asset tags; an asset matches when it carries all requested tags.
   tags?: string[];
@@ -43,20 +53,161 @@ export interface SearchQuery {
   // channel (issue #168 acceptance criterion).
   tamsFlowId?: string;
   tamsTimerange?: string;
+  // Media ID (ADR-028 D9/§6.7, issue #1368). EXACT-EQUALITY filter on the
+  // asset's `mediaId` — the same semantics `status` and `tamsTimerange` have,
+  // and deliberately NOT a substring match: a partial Media ID match would
+  // return the wrong asset for a near-miss identifier, and searching for a
+  // Media ID is a lookup. Already normalised to the canonical upper-case form by
+  // the route (normaliseMediaId, data/media-id.ts); the matcher normalises again
+  // defensively so a direct repository caller cannot get a false miss.
+  mediaId?: string;
   // Lifecycle status (issue #833). EXACT match on the asset's `status`, the
   // identical semantics `GET /api/v1/assets/` already has via
   // `ListOptions.status` (asset-repo.ts) -> `state` Mango mirror
   // (couch-asset-repo.ts buildSelector). Asset-only: collections have no
   // lifecycle state, so setting it excludes every collection hit.
   status?: AssetStatus;
+  // Creator filter (issue #1371). A SET of principal ids; an asset matches when
+  // its recorded creator id equals ANY of them (OR within the parameter), while
+  // the filter as a whole is still ANDed with every other filter here — the same
+  // shape `tags` has, with OR instead of AND between the values because an id
+  // identifies one principal and an asset has exactly one creator, so requiring
+  // all of them could only ever match nothing.
+  //
+  // An asset whose creator is `null` (pre-#1369, no resolvable principal, or a
+  // creation path that records none — see `Asset.createdBy`, asset-repo.ts) NEVER
+  // matches: "created by nobody we recorded" is not an answer to "created by
+  // u-1". Asset-only, like `status` and `mediaId`: a collection carries no
+  // creator, so asking for one excludes every collection hit.
+  //
+  // Matching is EXACT and case-sensitive on `CreatedBy.id` (asset-repo.ts), for
+  // the same reason `mediaId` is exact: a near-miss identifier must not answer
+  // with another user's assets. The display `name` is never matched — it is
+  // decoration, never an identity (asset-repo.ts `CreatedBy`).
+  createdBy?: string[];
   // Inclusive created-at range (issue #833), already normalised to canonical UTC
   // instants by the route (created-range.ts). Applies to assets AND collections
   // (both carry a `createdAt`), and — like every other filter here — is applied
   // to the whole matched set before the page slice, so it narrows `total` too.
   createdFrom?: string;
   createdTo?: string;
+  // Server-side sort of the ASSET hits (issue #1356). Absent means "unsorted":
+  // every backend keeps the order it produced before this field existed, so an
+  // existing caller sees byte-identical pages (backward compatible). When set,
+  // the sort is applied to the WHOLE matched set before the page slice — like
+  // every filter here — so page 2 continues page 1 instead of ordering a page
+  // in hand. Collection hits are NOT affected: they keep their existing
+  // createdAt/id placement (issue #1356: "collection hits keep their current
+  // placement").
+  sort?: SearchSortField;
+  // Direction of `sort`. Absent means the field's natural default
+  // (`defaultSortOrder`): descending for the time/duration fields (newest,
+  // longest first), ascending for the title. Ignored when `sort` is absent.
+  order?: SearchSortOrder;
   page?: number;
   pageSize?: number;
+}
+
+// Sortable asset fields (issue #1356). Each name maps to ONE field that already
+// exists on the Asset type (src/data/asset-repo.ts `Asset`), so nothing here
+// invents storage:
+//   - `title`    -> Asset.name          (asset-repo.ts Asset.name, the canonical
+//                                        editorial title persisted at
+//                                        `descriptive.title`)
+//   - `createdAt`-> Asset.createdAt     (asset-repo.ts:858)
+//   - `updatedAt`-> Asset.updatedAt     (asset-repo.ts:859)
+//   - `duration` -> Asset.technicalMetadata.durationSeconds
+//                                       (asset-repo.ts:375 TechnicalMetadata
+//                                        .durationSeconds)
+export const SEARCH_SORT_FIELDS = ['title', 'createdAt', 'updatedAt', 'duration'] as const;
+export type SearchSortField = (typeof SEARCH_SORT_FIELDS)[number];
+
+export const SEARCH_SORT_ORDERS = ['asc', 'desc'] as const;
+export type SearchSortOrder = (typeof SEARCH_SORT_ORDERS)[number];
+
+// The direction a field sorts in when the caller named a `sort` but no `order`
+// (issue #1356): `desc` for the dates and the duration — newest/longest first is
+// what an operator means by "sort by date" — and `asc` for the title, where A-Z
+// is the expected reading order.
+export function defaultSortOrder(field: SearchSortField): SearchSortOrder {
+  return field === 'title' ? 'asc' : 'desc';
+}
+
+// The duration a `sort=duration` compares on, or undefined when the asset has
+// none. Read defensively (and guarded against a non-finite value) because
+// `technicalMetadata` is optional AND nullable on the Asset type — an asset that
+// has not been probed, or whose probe failed (`technicalMetadataError`), simply
+// has no duration and sorts last in BOTH directions.
+export function assetSortDuration(asset: Asset): number | undefined {
+  const seconds = asset.technicalMetadata?.durationSeconds;
+  return typeof seconds === 'number' && Number.isFinite(seconds) ? seconds : undefined;
+}
+
+// Compare two assets on the named field in the named direction (issue #1356).
+//
+// Two rules make a paged sort usable:
+//   - MISSING VALUES SORT LAST IN BOTH DIRECTIONS. Only `duration` can be
+//     missing (name/createdAt/updatedAt are required on Asset), and an asset
+//     with no duration is not "zero seconds long" — it is unknown, so it is
+//     never allowed to lead an ascending page.
+//   - TIES BREAK ON ASSET ID, ALWAYS ASCENDING, regardless of `order`. The id is
+//     unique per workspace, so the total order is strict: no asset can shift
+//     between two equal-keyed neighbours across requests and appear on two pages
+//     (issue #1356 acceptance criterion 1). The tie-break direction is NOT
+//     flipped with `order` because its job is determinism, not presentation.
+export function compareAssetsBySort(
+  a: Asset,
+  b: Asset,
+  sort: SearchSortField,
+  order: SearchSortOrder
+): number {
+  const direction = order === 'asc' ? 1 : -1;
+  let primary = 0;
+  if (sort === 'duration') {
+    const da = assetSortDuration(a);
+    const db = assetSortDuration(b);
+    if (da === undefined || db === undefined) {
+      // Absent-last, evaluated BEFORE `direction` is applied so it holds for
+      // `asc` and `desc` alike. Both absent falls through to the id tie-break.
+      if (da !== undefined) return -1;
+      if (db !== undefined) return 1;
+      primary = 0;
+    } else {
+      primary = da === db ? 0 : da < db ? -1 : 1;
+    }
+  } else if (sort === 'title') {
+    // Case-insensitive (issue #1356): "apple" sorts beside "Apple", not after
+    // "Zebra" the way a raw code-unit comparison would order it.
+    primary = a.name.toLowerCase().localeCompare(b.name.toLowerCase(), 'en');
+  } else {
+    // ISO-8601 UTC instants, so lexicographic order IS chronological order —
+    // the same comparison the existing default ordering makes
+    // (couch-search-repo.ts `a.createdAt.localeCompare(b.createdAt)`).
+    const va = sort === 'createdAt' ? a.createdAt : a.updatedAt;
+    const vb = sort === 'createdAt' ? b.createdAt : b.updatedAt;
+    primary = va.localeCompare(vb);
+  }
+  if (primary !== 0) {
+    return primary * direction;
+  }
+  return a.id.localeCompare(b.id);
+}
+
+// Apply the requested sort to a matched asset set (issue #1356). Shared by both
+// SearchRepository implementations (inmemory-search-repo.ts,
+// couch-search-repo.ts) so the order a caller gets does not depend on the
+// backend — the same reason `matchesQuery` is shared.
+//
+// With no `sort` the input order is returned UNCHANGED (and the array is not
+// copied), which is what keeps the default response byte-identical to the
+// pre-#1356 behaviour.
+export function sortAssetHits(assets: Asset[], query: SearchQuery): Asset[] {
+  const sort = query.sort;
+  if (!sort) {
+    return assets;
+  }
+  const order = query.order ?? defaultSortOrder(sort);
+  return [...assets].sort((a, b) => compareAssetsBySort(a, b, sort, order));
 }
 
 // A collection projected into the search surface (issue #561). Mirrors the
@@ -121,10 +272,86 @@ export function collectionTags(collection: Collection): string[] {
   return Array.isArray(tags) ? tags.filter((t): t is string => typeof t === 'string') : [];
 }
 
+// Combining marks that are ALWAYS stripped by the free-text fold (issue #1406):
+// the whole Combining Diacritical Marks block U+0300–U+036F except the ring
+// above (U+030A) and the diaeresis (U+0308), which are handled by the second
+// alternative below. Written as two ranges around the two exceptions rather than
+// as a negated class so the exception is visible in the pattern itself.
+//
+// The second alternative strips the ring/diaeresis too, but ONLY when it does
+// not sit on `a`/`A`/`o`/`O` — i.e. everywhere `å ä ö Å Ä Ö` are not what the
+// pair spells. `ü` is folded to `u` by it (the diaeresis follows `u`), `ï` to
+// `i`, while `ä` and `ö` keep their mark and recompose.
+//
+// CONTRACT (CLAUDE.md rule 7): ECMA-262 `String.prototype.normalize` (ES2015,
+// §22.1.3.13) with the "NFD"/"NFC" forms, and RegExp lookbehind assertions
+// (ES2018) — both platform built-ins on Node >= 22 (package.json `engines.node`:
+// ">=22"). Unicode: `a` U+0061 + U+030A = `å` U+00E5, + U+0308 = `ä` U+00E4;
+// `o` U+006F + U+0308 = `ö` U+00F6 (and the U+00C5/U+00C4/U+00D6 upper-case
+// pairs), which is the canonical decomposition NFD produces and NFC undoes.
+//
+// KNOWN EDGE (no behaviour change intended): `String.prototype.replace`
+// evaluates each lookbehind against the ORIGINAL subject string, not against the
+// partially-rewritten output (ECMA-262 §22.2.7.2 RegExpBuiltinExec runs on `S`;
+// the replacements are only concatenated afterwards). So in a letter carrying
+// SEVERAL combining marks the lookbehind sees the preceding MARK, not the base
+// letter: in a decomposed `a` + U+0323 (dot below) + U+0308, the U+0308 is
+// preceded by U+0323, `(?<![aAoO])` holds, and the diaeresis is stripped too —
+// the sequence folds to `a` rather than recomposing to `ä`. Canonical ordering
+// (NFD sorts the below-mark before the above-mark) means this is the form such
+// input takes. It only affects multi-mark stacks, which no acceptance criterion
+// of issue #1406 covers (those are about single-accent Latin text and `å ä ö`);
+// a plain `ä`/`å`/`ö`, composed or decomposed, has exactly one mark and still
+// takes the `(?<![aAoO])`-blocked path. Fixing it would mean matching the whole
+// base+marks cluster in one pass instead of marks individually — deliberately
+// not done here.
+const STRIPPED_COMBINING_MARKS = /[̀-̇̉̋-ͯ]|(?<![aAoO])[̈̊]/gu;
+
+// Fold one side of the free-text (`q`) comparison (issue #1406).
+//
+// Shared by the asset matcher (matchesQuery) and the collection matcher
+// (matchesCollectionQuery) and applied to BOTH the stored string and the query,
+// so the two surfaces cannot drift and `cafe` finds `Café` the same way on each.
+//
+// Three steps, in this order:
+//   1. NFD — decompose every precomposed letter into base + combining marks, so
+//      one rule can see the accent regardless of how the input was composed
+//      (criterion 5: a query and a title differing only in NFC vs NFD match).
+//   2. Strip the combining marks, EXCEPT the ring above / diaeresis sitting on
+//      `a`/`o` — `å ä ö` are letters of their own in Swedish, not accented `a`
+//      and `o` (criterion 2: `o` must not find `ö`, `a` must not find `å`/`ä`).
+//   3. NFC — recompose. This is load-bearing, not cosmetic: without it a kept
+//      `ö` stays the two code points `o` + U+0308, and a substring search for
+//      `o` would find the `o` inside it, which is exactly the rule step 2 set
+//      out to protect.
+// Then lower-case, which is the case-insensitivity this comparison already had
+// before this change.
+//
+// An all-ASCII string is returned unchanged apart from the lower-casing: ASCII
+// carries no combining marks and is unaffected by either normalisation form, so
+// an all-ASCII query keeps answering exactly the set it answered before
+// (criterion 4).
+export function foldForSearch(value: string): string {
+  return value.normalize('NFD').replace(STRIPPED_COMBINING_MARKS, '').normalize('NFC').toLowerCase();
+}
+
+// Does the folded `haystack` contain `needle` (issue #1406)? Only the haystack
+// is folded here: `needle` MUST already be folded by the caller, because the
+// query term is folded once per request rather than once per candidate string.
+// Both call sites (matchesQuery, matchesCollectionQuery) pre-fold it.
+// The one place the free-text substring rule lives, so asset and collection
+// matching stay in lockstep by construction. `undefined` (an absent
+// description) never matches, which is the `?? false` the two call sites had
+// before.
+export function foldedIncludes(haystack: string | undefined, needle: string): boolean {
+  return haystack === undefined ? false : foldForSearch(haystack).includes(needle);
+}
+
 // Match a collection against the shared SearchQuery (issue #561), mirroring
 // matchesQuery() for assets so collection and asset search rules stay in
 // lockstep:
-//   - `q` matches case-insensitively over the collection name and description.
+//   - `q` matches case-insensitively, and accent-insensitively except for
+//     `å ä ö` (issue #1406), over the collection name and description.
 //   - `tags` requires ALL requested tags (AND semantics), like assets.
 //   - `metadata.<key>=<value>` matches against the open `custom` bag (issue #559
 //     ADR-005 typed-core + open-`custom`), the collection analogue of the asset
@@ -136,7 +363,22 @@ export function collectionTags(collection: Collection): string[] {
 export function matchesCollectionQuery(collection: Collection, query: SearchQuery): boolean {
   // `status` joins the asset-only filters (issue #833): a collection has no
   // lifecycle state, so a query that asks for one is not asking for collections.
-  if (query.mimeType || query.tamsFlowId || query.tamsTimerange || query.status) {
+  // `mediaId` joins the asset-only filters (issue #1368): a Media ID identifies
+  // an ASSET (ADR-028), collections are never minted one, so a query that asks
+  // for one is not asking for collections.
+  // `createdBy` joins them too (issue #1371): the immutable creator is recorded
+  // on the ASSET document (`administrative.createdBy`, asset-document.ts) and a
+  // collection has no creator field at all (collection-repo.ts `Collection`), so
+  // a query that filters on one is not asking for collections — the same
+  // reasoning, and the same consequence, as `status`.
+  if (
+    query.mimeType ||
+    query.tamsFlowId ||
+    query.tamsTimerange ||
+    query.status ||
+    query.mediaId ||
+    (query.createdBy && query.createdBy.length > 0)
+  ) {
     return false;
   }
   // The created-at range (issue #833) is NOT asset-only — a collection carries a
@@ -145,9 +387,12 @@ export function matchesCollectionQuery(collection: Collection, query: SearchQuer
     return false;
   }
   if (query.q) {
-    const q = query.q.toLowerCase();
-    const inName = collection.name.toLowerCase().includes(q);
-    const inDescription = collection.description?.toLowerCase().includes(q) ?? false;
+    // Accent-folded on both sides (issue #1406), via the SAME helper the asset
+    // matcher uses, so a collection answers a free-text term on identical terms
+    // to an asset.
+    const q = foldForSearch(query.q);
+    const inName = foldedIncludes(collection.name, q);
+    const inDescription = foldedIncludes(collection.description, q);
     if (!inName && !inDescription) {
       return false;
     }
@@ -339,6 +584,46 @@ export function assetTamsFlowIds(asset: Asset): string[] {
   return Array.isArray(ids) ? ids.filter((id): id is string => typeof id === 'string') : [];
 }
 
+// The canonical Media ID a free-text term addresses, or undefined when the term
+// is not a Media ID at all (ADR-028 §3.4, issue #1368).
+//
+// This is what makes `GET /api/v1/search/?q=A7KD-000001` answer with the asset:
+// `q` is otherwise a case-insensitive SUBSTRING match over name/description, and
+// a Media ID appears in neither. The term must normalise to a COMPLETE Media ID
+// — the match is exact equality on `mediaId`, never a partial or prefix match —
+// so a near-miss identifier returns nothing rather than someone else's asset
+// (the hazard ADR-028 §6.7 names when it rules out folding the Media ID into
+// free text as a substring). A term that is not a Media ID leaves `q` behaving
+// exactly as before.
+export function mediaIdSearchTerm(q: string | undefined): string | undefined {
+  return q === undefined ? undefined : normaliseMediaId(q);
+}
+
+// Match one asset against the creator filter (issue #1371).
+//
+// OR over the requested ids: an asset matches when its recorded creator id
+// equals any one of them, so `?createdBy=u-1&createdBy=u-2` is "either user".
+// An asset with NO recorded creator (`createdBy` null/undefined) never matches,
+// which is why the read accessor is used rather than a raw field read: it folds
+// both absent representations onto the same `null`.
+// CONTRACT: `createdByFor` / `CreatedBy.id` (src/data/asset-repo.ts).
+export function matchesCreatedBy(asset: Asset, ids: readonly string[]): boolean {
+  const creator = createdByFor(asset);
+  if (creator === null) {
+    return false;
+  }
+  return ids.includes(creator.id);
+}
+
+// Exact Media ID equality against the asset, on canonical form (issue #1368).
+// Normalises the query side so a lower- or mixed-case value matches the stored
+// upper-case one; an asset with no `mediaId` (created before #1366, or not yet
+// backfilled) can never match.
+export function matchesMediaId(asset: Asset, value: string): boolean {
+  const canonical = normaliseMediaId(value);
+  return canonical !== undefined && asset.mediaId === canonical;
+}
+
 export function clampPage(page?: number): number {
   if (page === undefined || Number.isNaN(page)) {
     return 1;
@@ -364,14 +649,37 @@ export function matchesQuery(asset: Asset, query: SearchQuery): boolean {
   if (query.status && asset.status !== query.status) {
     return false;
   }
+  // Media ID exact-equality filter (ADR-028 D9, issue #1368), in the exact-filter
+  // tier beside `status` and independent of `q`.
+  if (query.mediaId && !matchesMediaId(asset, query.mediaId)) {
+    return false;
+  }
+  // Creator filter (issue #1371), in the exact-filter tier beside `status` and
+  // `mediaId` and likewise independent of `q`. An empty array is treated as "no
+  // filter" (the route never produces one — it normalises an all-blank value to
+  // undefined — so this only guards a direct repository caller).
+  if (query.createdBy && query.createdBy.length > 0 && !matchesCreatedBy(asset, query.createdBy)) {
+    return false;
+  }
   if (!withinCreatedRange(asset.createdAt, query)) {
     return false;
   }
   if (query.q) {
-    const q = query.q.toLowerCase();
-    const inName = asset.name.toLowerCase().includes(q);
-    const inDescription = asset.description?.toLowerCase().includes(q) ?? false;
-    if (!inName && !inDescription) {
+    // Accent-folded on both sides (issue #1406): `cafe` finds `Café`, `muller`
+    // finds `Müller`, while `å ä ö` stay letters of their own so `o` never finds
+    // `ö`. The fold is applied to the stored name AND description and to the
+    // query, through the same helper matchesCollectionQuery uses.
+    const q = foldForSearch(query.q);
+    const inName = foldedIncludes(asset.name, q);
+    const inDescription = foldedIncludes(asset.description, q);
+    // A `q` that IS a complete Media ID also matches the asset carrying it
+    // (issue #1368), so `?q=A7KD-000001` — in any case, hyphen optional —
+    // answers with that asset. Exact equality only: the substring tier above
+    // covers name/description, and a partial Media ID deliberately matches
+    // nothing (ADR-028 §6.7).
+    const mediaIdTerm = mediaIdSearchTerm(query.q);
+    const isMediaIdHit = mediaIdTerm !== undefined && asset.mediaId === mediaIdTerm;
+    if (!inName && !inDescription && !isMediaIdHit) {
       return false;
     }
   }

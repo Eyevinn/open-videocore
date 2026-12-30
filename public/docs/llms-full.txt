@@ -119,6 +119,9 @@ Response 202 (application/json)
   "status": "pending"
 }
 
+  Response 501
+Provisioning refused by this deployment’s own configuration: DEFAULT_OBJECT_STORE_SERVICE_ID names an object store this build cannot create, so a stack would be recorded against a store it was not built on. error names both the configured and the provisionable service id. Nothing is created and no stack record is written; unset the variable, or set it to the provisionable id, to provision.
+
   GET /api/v1/provision/operations
 
   List provisioning operations.
@@ -533,6 +536,7 @@ Response 200 (application/json)
       "createdAt": "string",
       "updatedAt": "string",
       "slug": "string",
+      "mediaId": "string",
       "description": "string",
       "reviewState": "draft",
       "deleteLock": {
@@ -550,8 +554,7 @@ Response 200 (application/json)
           "thumbnails": null
         },
         "rehydrating": []
-      },
-      "parentId": "string"
+      }
     }
   ],
   "limit": 0,
@@ -563,6 +566,10 @@ Response 200 (application/json)
 
   Create an asset record.
 
+  Parameters
+Name | In | Type | Required | Description
+x-user-id | header | string | optional | End-user identity a TRUSTED fronting service (e.g. a back-end-for-frontend) asserts on behalf of the person acting, recorded as the immutable createdBy.id of the asset this request creates. Honoured only when the deployment declares its fronting layer trusted (OVC_TRUST_ROLE_HEADER=true); a direct caller's value is stripped at the trust boundary and the authenticated deployment principal is recorded instead, so this header cannot be used to attribute an asset to someone else. An absent, or invalid, value is ignored rather than rejected — it never fails the create, it only leaves createdBy reading null. Example: u-42.
+x-user-name | header | string | optional | OPTIONAL display name for the X-User-Id above, recorded as createdBy.name on the created asset. Decoration only: it is never an identity, never compared, never used for authorisation, and never matched by the ?createdBy= search filter — createdBy.id alone answers who created an asset. Honoured ONLY alongside a valid, trusted X-User-Id; on its own, or from an untrusted caller, it is dropped. An absent, over-long (>256 characters) or control-character value is ignored rather than rejected, and the name key is then simply absent from createdBy. Spaces and commas are allowed — real names contain them. Example: Alice Example.
   Request
 Request body (application/json)
 {
@@ -594,6 +601,7 @@ Response 201 (application/json)
   "createdAt": "string",
   "updatedAt": "string",
   "slug": "string",
+  "mediaId": "string",
   "description": "string",
   "reviewState": "draft",
   "deleteLock": {
@@ -616,12 +624,15 @@ Response 201 (application/json)
         "startedAt": "string"
       }
     ]
-  },
-  "parentId": "string"
+  }
 }
 Field notes- name — Canonical editorial title of the asset. Set on ingest via title (or the legacy name alias) and persisted to descriptive.title; this is the single documented location for title across GET, list, and search responses. There is no separate top-level title field.
+- mediaId — Short, human-quotable permanent identifier: a four-character workspace code (Crockford base32, no I/L/O/U) plus a per-workspace running number, zero-padded to six digits and widening past 999999 — do not assume a fixed total length. Minted server-side on create and never reissued, including after archive or purge. Read-only: a value sent in a create or update body is ignored.
 - sourceSizeBytes — Byte length of the stored source object, as recorded when ingest completed. Omitted — never 0 — when no length was ever recorded for the current object key, e.g. an asset ingested through a finalize path that could not learn the size. A present value always describes the current objectKey.
+- packagedOutputStale — True when the packaged output (manifestUrls, packagedOutput) was produced from an EARLIER encode than the current renditions — set when a re-encode completes and no new package follows it. Omitted (never false) when the two agree. The manifests are left in place and keep playing the previous package; re-run packaging to resolve it, which clears this flag and repoints manifestUrls.
+- tagInfo — Who attached each of the asset's tags, and when — one entry per value in tags, in the same order. Read-only and derived: tags remains the sole source of truth for membership and is unchanged by this field. Absent exactly when tags is absent. Re-adding a tag that is already present does not change its entry. Example: [{"tag":"news","addedBy":"u-42","addedAt":"2026-06-01T09:30:00.000Z"},{"tag":"archive","addedBy":null,"addedAt":null}].
 - retention — Retention window for an archived asset (issue #1034). Present only while status is archived; absent on every other asset.
+- createdBy — Who created the asset, captured once at creation time alongside createdAt. null means no creator was recorded, which on its own does NOT mean the asset was created anonymously. Three cases read null: an asset created before this field existed; an asset created on a path with no resolvable principal; and an asset created through an asset-creating path that does not record a creator yet. The request-bound creation paths record one: POST /api/v1/assets and ingest by URL (POST /api/v1/assets/ingest-url, both the OSC-managed and the external-backend source). Watch-folder ingest records null by design — it runs with no calling principal and its configuration names no owning service principal, so there is nothing honest to record. The child assets created by POST /api/v1/assets/{id}/clip and POST /api/v1/assets/{id}/export, and the compatibility encode route (POST /api/v1/encore/encoreJobs), still create assets with createdBy: null even for an authenticated caller, so do not read null as "legacy" or as "no principal was available". IMMUTABLE: the value is the asset's CREATOR and never the last writer — a createdBy member sent in a PATCH /api/v1/assets/{id} body is IGNORED (silently stripped by the request body schema, never a 4xx), and finishing an upload against an existing asset (POST /api/v1/assets/{id}/multipart/{uploadId}/complete, POST /api/v1/assets/{id}/upload-complete) likewise leaves it untouched, so the principal that created the asset and initiated the upload stays recorded even when a different principal completes it.
 
   GET /api/v1/assets/by-external-id/{namespace}/{id}
 
@@ -650,6 +661,7 @@ Response 200 (application/json)
   "createdAt": "string",
   "updatedAt": "string",
   "slug": "string",
+  "mediaId": "string",
   "description": "string",
   "reviewState": "draft",
   "deleteLock": {
@@ -672,12 +684,74 @@ Response 200 (application/json)
         "startedAt": "string"
       }
     ]
-  },
-  "parentId": "string"
+  }
 }
 Field notes- name — Canonical editorial title of the asset. Set on ingest via title (or the legacy name alias) and persisted to descriptive.title; this is the single documented location for title across GET, list, and search responses. There is no separate top-level title field.
+- mediaId — Short, human-quotable permanent identifier: a four-character workspace code (Crockford base32, no I/L/O/U) plus a per-workspace running number, zero-padded to six digits and widening past 999999 — do not assume a fixed total length. Minted server-side on create and never reissued, including after archive or purge. Read-only: a value sent in a create or update body is ignored.
 - sourceSizeBytes — Byte length of the stored source object, as recorded when ingest completed. Omitted — never 0 — when no length was ever recorded for the current object key, e.g. an asset ingested through a finalize path that could not learn the size. A present value always describes the current objectKey.
+- packagedOutputStale — True when the packaged output (manifestUrls, packagedOutput) was produced from an EARLIER encode than the current renditions — set when a re-encode completes and no new package follows it. Omitted (never false) when the two agree. The manifests are left in place and keep playing the previous package; re-run packaging to resolve it, which clears this flag and repoints manifestUrls.
+- tagInfo — Who attached each of the asset's tags, and when — one entry per value in tags, in the same order. Read-only and derived: tags remains the sole source of truth for membership and is unchanged by this field. Absent exactly when tags is absent. Re-adding a tag that is already present does not change its entry. Example: [{"tag":"news","addedBy":"u-42","addedAt":"2026-06-01T09:30:00.000Z"},{"tag":"archive","addedBy":null,"addedAt":null}].
 - retention — Retention window for an archived asset (issue #1034). Present only while status is archived; absent on every other asset.
+- createdBy — Who created the asset, captured once at creation time alongside createdAt. null means no creator was recorded, which on its own does NOT mean the asset was created anonymously. Three cases read null: an asset created before this field existed; an asset created on a path with no resolvable principal; and an asset created through an asset-creating path that does not record a creator yet. The request-bound creation paths record one: POST /api/v1/assets and ingest by URL (POST /api/v1/assets/ingest-url, both the OSC-managed and the external-backend source). Watch-folder ingest records null by design — it runs with no calling principal and its configuration names no owning service principal, so there is nothing honest to record. The child assets created by POST /api/v1/assets/{id}/clip and POST /api/v1/assets/{id}/export, and the compatibility encode route (POST /api/v1/encore/encoreJobs), still create assets with createdBy: null even for an authenticated caller, so do not read null as "legacy" or as "no principal was available". IMMUTABLE: the value is the asset's CREATOR and never the last writer — a createdBy member sent in a PATCH /api/v1/assets/{id} body is IGNORED (silently stripped by the request body schema, never a 4xx), and finishing an upload against an existing asset (POST /api/v1/assets/{id}/multipart/{uploadId}/complete, POST /api/v1/assets/{id}/upload-complete) likewise leaves it untouched, so the principal that created the asset and initiated the upload stays recorded even when a different principal completes it.
+
+  GET /api/v1/assets/by-media-id/{mediaId}
+
+  Resolve an asset by its Media ID
+
+  Resolve a single asset by its Media ID (ADR-028) — the short, human-quotable permanent identifier <CODE>-<NUMBER>, a four-character workspace code (Crockford base32, no I/L/O/U) plus a per-workspace running number zero-padded to six digits and widening past 999999, so do not assume a fixed total length. Matching is CASE-INSENSITIVE and the hyphen is optional: A7KD-000001, a7kd-000001 and a7kd000001 all resolve the same asset, and the code half additionally folds the Crockford homoglyphs I/L to 1 and O to 0. The lookup is scoped to the caller’s workspace, so a Media ID belonging to another workspace is indistinguishable from an unknown one: both answer 404 not_found. A value that is not a Media ID at all is rejected with 400 invalid_media_id.
+
+  Parameters
+Name | In | Type | Required | Description
+mediaId | path | string | required | Media ID of the asset: <CODE>-<NUMBER> (e.g. A7KD-000001). Case-insensitive, and the hyphen may be omitted (a7kd000001); the code half also folds the Crockford homoglyphs I/L to 1 and O to 0. Required, non-empty.
+  Response
+Response 200 (application/json)
+{
+  "id": "string",
+  "name": "string",
+  "status": "uploading",
+  "statusHistory": [
+    {
+      "at": "string",
+      "from": "uploading",
+      "to": "uploading",
+      "reason": "string"
+    }
+  ],
+  "createdAt": "string",
+  "updatedAt": "string",
+  "slug": "string",
+  "mediaId": "string",
+  "description": "string",
+  "reviewState": "draft",
+  "deleteLock": {
+    "locked": true,
+    "lockedAt": "string",
+    "reason": "string",
+    "lockedBy": "string"
+  },
+  "storageTiering": {
+    "tiers": {
+      "source": "hot",
+      "renditions": "hot",
+      "packaged": "hot",
+      "subtitles": "hot",
+      "thumbnails": "hot"
+    },
+    "rehydrating": [
+      {
+        "byteClass": "source",
+        "startedAt": "string"
+      }
+    ]
+  }
+}
+Field notes- name — Canonical editorial title of the asset. Set on ingest via title (or the legacy name alias) and persisted to descriptive.title; this is the single documented location for title across GET, list, and search responses. There is no separate top-level title field.
+- mediaId — Short, human-quotable permanent identifier: a four-character workspace code (Crockford base32, no I/L/O/U) plus a per-workspace running number, zero-padded to six digits and widening past 999999 — do not assume a fixed total length. Minted server-side on create and never reissued, including after archive or purge. Read-only: a value sent in a create or update body is ignored.
+- sourceSizeBytes — Byte length of the stored source object, as recorded when ingest completed. Omitted — never 0 — when no length was ever recorded for the current object key, e.g. an asset ingested through a finalize path that could not learn the size. A present value always describes the current objectKey.
+- packagedOutputStale — True when the packaged output (manifestUrls, packagedOutput) was produced from an EARLIER encode than the current renditions — set when a re-encode completes and no new package follows it. Omitted (never false) when the two agree. The manifests are left in place and keep playing the previous package; re-run packaging to resolve it, which clears this flag and repoints manifestUrls.
+- tagInfo — Who attached each of the asset's tags, and when — one entry per value in tags, in the same order. Read-only and derived: tags remains the sole source of truth for membership and is unchanged by this field. Absent exactly when tags is absent. Re-adding a tag that is already present does not change its entry. Example: [{"tag":"news","addedBy":"u-42","addedAt":"2026-06-01T09:30:00.000Z"},{"tag":"archive","addedBy":null,"addedAt":null}].
+- retention — Retention window for an archived asset (issue #1034). Present only while status is archived; absent on every other asset.
+- createdBy — Who created the asset, captured once at creation time alongside createdAt. null means no creator was recorded, which on its own does NOT mean the asset was created anonymously. Three cases read null: an asset created before this field existed; an asset created on a path with no resolvable principal; and an asset created through an asset-creating path that does not record a creator yet. The request-bound creation paths record one: POST /api/v1/assets and ingest by URL (POST /api/v1/assets/ingest-url, both the OSC-managed and the external-backend source). Watch-folder ingest records null by design — it runs with no calling principal and its configuration names no owning service principal, so there is nothing honest to record. The child assets created by POST /api/v1/assets/{id}/clip and POST /api/v1/assets/{id}/export, and the compatibility encode route (POST /api/v1/encore/encoreJobs), still create assets with createdBy: null even for an authenticated caller, so do not read null as "legacy" or as "no principal was available". IMMUTABLE: the value is the asset's CREATOR and never the last writer — a createdBy member sent in a PATCH /api/v1/assets/{id} body is IGNORED (silently stripped by the request body schema, never a 4xx), and finishing an upload against an existing asset (POST /api/v1/assets/{id}/multipart/{uploadId}/complete, POST /api/v1/assets/{id}/upload-complete) likewise leaves it untouched, so the principal that created the asset and initiated the upload stays recorded even when a different principal completes it.
 
   GET /api/v1/assets/by-tams-address
 
@@ -706,6 +780,7 @@ Response 200 (application/json)
       "createdAt": "string",
       "updatedAt": "string",
       "slug": "string",
+      "mediaId": "string",
       "description": "string",
       "reviewState": "draft",
       "deleteLock": {
@@ -723,8 +798,7 @@ Response 200 (application/json)
           "thumbnails": null
         },
         "rehydrating": []
-      },
-      "parentId": "string"
+      }
     }
   ],
   "limit": 0,
@@ -736,6 +810,10 @@ Response 200 (application/json)
 
   Ingest a video from a public URL into a new asset.
 
+  Parameters
+Name | In | Type | Required | Description
+x-user-id | header | string | optional | End-user identity a TRUSTED fronting service (e.g. a back-end-for-frontend) asserts on behalf of the person acting, recorded as the immutable createdBy.id of the asset this request creates. Honoured only when the deployment declares its fronting layer trusted (OVC_TRUST_ROLE_HEADER=true); a direct caller's value is stripped at the trust boundary and the authenticated deployment principal is recorded instead, so this header cannot be used to attribute an asset to someone else. An absent, or invalid, value is ignored rather than rejected — it never fails the create, it only leaves createdBy reading null. Example: u-42.
+x-user-name | header | string | optional | OPTIONAL display name for the X-User-Id above, recorded as createdBy.name on the created asset. Decoration only: it is never an identity, never compared, never used for authorisation, and never matched by the ?createdBy= search filter — createdBy.id alone answers who created an asset. Honoured ONLY alongside a valid, trusted X-User-Id; on its own, or from an untrusted caller, it is dropped. An absent, over-long (>256 characters) or control-character value is ignored rather than rejected, and the name key is then simply absent from createdBy. Spaces and commas are allowed — real names contain them. Example: Alice Example.
   Request
 Request body (application/json)
 {
@@ -763,11 +841,11 @@ Response 202 (application/json)
 
   Deprecated legacy free-text-only search alias. Use the canonical Search endpoint instead.
 
-  Deprecated free-text alias. Use the canonical GET /api/v1/search/?q=<term> endpoint instead, which serves the same free-text results plus tag, mimeType, metadata, and TAMS filters with total/page pagination. This alias only accepts q and returns { items }; it is retained for backward compatibility and will be removed in a future major version.
+  Deprecated free-text alias. Use the canonical GET /api/v1/search/?q=<term> endpoint instead, which answers the same asset set for an all-ASCII query and adds tag, mimeType, metadata, and TAMS filters with total/page pagination. The two differ on accents: the canonical endpoint ignores them (cafe finds Café, except for å ä ö — issue #1406), while this alias matches the stored text literally and is case-insensitive only. This alias accepts just q and returns { items }; it is retained for backward compatibility and will be removed in a future major version.
 
   Parameters
 Name | In | Type | Required | Description
-q | query | string | required | Case-insensitive free-text query matched against the asset title (the canonical name field, persisted at descriptive.title) and description — regardless of whether the client set the title through the ingest title field or the legacy name alias (issue #347).
+q | query | string | required | Case-insensitive free-text query matched against the asset title (the canonical name field, persisted at descriptive.title) and description — regardless of whether the client set the title through the ingest title field or the legacy name alias (issue #347). Accents must be typed as stored: this alias is NOT accent-insensitive, so cafe does not match Café here. Use GET /api/v1/search/?q= for accent-insensitive matching (issue #1406).
   Response
 Response 200 (application/json)
 {
@@ -787,6 +865,7 @@ Response 200 (application/json)
       "createdAt": "string",
       "updatedAt": "string",
       "slug": "string",
+      "mediaId": "string",
       "description": "string",
       "reviewState": "draft",
       "deleteLock": {
@@ -804,8 +883,7 @@ Response 200 (application/json)
           "thumbnails": null
         },
         "rehydrating": []
-      },
-      "parentId": "string"
+      }
     }
   ]
 }
@@ -834,6 +912,7 @@ Response 200 (application/json)
   "createdAt": "string",
   "updatedAt": "string",
   "slug": "string",
+  "mediaId": "string",
   "description": "string",
   "reviewState": "draft",
   "deleteLock": {
@@ -856,16 +935,21 @@ Response 200 (application/json)
         "startedAt": "string"
       }
     ]
-  },
-  "parentId": "string"
+  }
 }
 Field notes- name — Canonical editorial title of the asset. Set on ingest via title (or the legacy name alias) and persisted to descriptive.title; this is the single documented location for title across GET, list, and search responses. There is no separate top-level title field.
+- mediaId — Short, human-quotable permanent identifier: a four-character workspace code (Crockford base32, no I/L/O/U) plus a per-workspace running number, zero-padded to six digits and widening past 999999 — do not assume a fixed total length. Minted server-side on create and never reissued, including after archive or purge. Read-only: a value sent in a create or update body is ignored.
 - sourceSizeBytes — Byte length of the stored source object, as recorded when ingest completed. Omitted — never 0 — when no length was ever recorded for the current object key, e.g. an asset ingested through a finalize path that could not learn the size. A present value always describes the current objectKey.
+- packagedOutputStale — True when the packaged output (manifestUrls, packagedOutput) was produced from an EARLIER encode than the current renditions — set when a re-encode completes and no new package follows it. Omitted (never false) when the two agree. The manifests are left in place and keep playing the previous package; re-run packaging to resolve it, which clears this flag and repoints manifestUrls.
+- tagInfo — Who attached each of the asset's tags, and when — one entry per value in tags, in the same order. Read-only and derived: tags remains the sole source of truth for membership and is unchanged by this field. Absent exactly when tags is absent. Re-adding a tag that is already present does not change its entry. Example: [{"tag":"news","addedBy":"u-42","addedAt":"2026-06-01T09:30:00.000Z"},{"tag":"archive","addedBy":null,"addedAt":null}].
 - retention — Retention window for an archived asset (issue #1034). Present only while status is archived; absent on every other asset.
+- createdBy — Who created the asset, captured once at creation time alongside createdAt. null means no creator was recorded, which on its own does NOT mean the asset was created anonymously. Three cases read null: an asset created before this field existed; an asset created on a path with no resolvable principal; and an asset created through an asset-creating path that does not record a creator yet. The request-bound creation paths record one: POST /api/v1/assets and ingest by URL (POST /api/v1/assets/ingest-url, both the OSC-managed and the external-backend source). Watch-folder ingest records null by design — it runs with no calling principal and its configuration names no owning service principal, so there is nothing honest to record. The child assets created by POST /api/v1/assets/{id}/clip and POST /api/v1/assets/{id}/export, and the compatibility encode route (POST /api/v1/encore/encoreJobs), still create assets with createdBy: null even for an authenticated caller, so do not read null as "legacy" or as "no principal was available". IMMUTABLE: the value is the asset's CREATOR and never the last writer — a createdBy member sent in a PATCH /api/v1/assets/{id} body is IGNORED (silently stripped by the request body schema, never a 4xx), and finishing an upload against an existing asset (POST /api/v1/assets/{id}/multipart/{uploadId}/complete, POST /api/v1/assets/{id}/upload-complete) likewise leaves it untouched, so the principal that created the asset and initiated the upload stays recorded even when a different principal completes it.
 
   PATCH /api/v1/assets/{id}
 
   Update asset fields.
+
+  Partially update an asset. At least one updatable field is required; metadata is SHALLOW-MERGED into the existing metadata (use PUT /api/v1/assets/{id}/metadata to replace it wholesale) and tags REPLACES the tag list wholesale. CREATOR (createdBy, issue #1369): immutable and NOT updatable here. It is not a member of this request body, so a createdBy sent anyway is IGNORED — silently stripped, never a 4xx — and the asset keeps the creator recorded when it was created: the response carries the unchanged value, and a caller cannot reassign authorship or become the creator by patching. The same holds for the other system-owned fields absent from this body (mediaId, createdAt). createdBy is therefore always the CREATOR and never the last writer, which is what makes GET /api/v1/search/?createdBy= a stable answer to "what did this person create?".
 
   Parameters
 Name | In | Type | Required
@@ -900,6 +984,7 @@ Response 200 (application/json)
   "createdAt": "string",
   "updatedAt": "string",
   "slug": "string",
+  "mediaId": "string",
   "description": "string",
   "reviewState": "draft",
   "deleteLock": {
@@ -922,12 +1007,15 @@ Response 200 (application/json)
         "startedAt": "string"
       }
     ]
-  },
-  "parentId": "string"
+  }
 }
 Field notes- name — Canonical editorial title of the asset. Set on ingest via title (or the legacy name alias) and persisted to descriptive.title; this is the single documented location for title across GET, list, and search responses. There is no separate top-level title field.
+- mediaId — Short, human-quotable permanent identifier: a four-character workspace code (Crockford base32, no I/L/O/U) plus a per-workspace running number, zero-padded to six digits and widening past 999999 — do not assume a fixed total length. Minted server-side on create and never reissued, including after archive or purge. Read-only: a value sent in a create or update body is ignored.
 - sourceSizeBytes — Byte length of the stored source object, as recorded when ingest completed. Omitted — never 0 — when no length was ever recorded for the current object key, e.g. an asset ingested through a finalize path that could not learn the size. A present value always describes the current objectKey.
+- packagedOutputStale — True when the packaged output (manifestUrls, packagedOutput) was produced from an EARLIER encode than the current renditions — set when a re-encode completes and no new package follows it. Omitted (never false) when the two agree. The manifests are left in place and keep playing the previous package; re-run packaging to resolve it, which clears this flag and repoints manifestUrls.
+- tagInfo — Who attached each of the asset's tags, and when — one entry per value in tags, in the same order. Read-only and derived: tags remains the sole source of truth for membership and is unchanged by this field. Absent exactly when tags is absent. Re-adding a tag that is already present does not change its entry. Example: [{"tag":"news","addedBy":"u-42","addedAt":"2026-06-01T09:30:00.000Z"},{"tag":"archive","addedBy":null,"addedAt":null}].
 - retention — Retention window for an archived asset (issue #1034). Present only while status is archived; absent on every other asset.
+- createdBy — Who created the asset, captured once at creation time alongside createdAt. null means no creator was recorded, which on its own does NOT mean the asset was created anonymously. Three cases read null: an asset created before this field existed; an asset created on a path with no resolvable principal; and an asset created through an asset-creating path that does not record a creator yet. The request-bound creation paths record one: POST /api/v1/assets and ingest by URL (POST /api/v1/assets/ingest-url, both the OSC-managed and the external-backend source). Watch-folder ingest records null by design — it runs with no calling principal and its configuration names no owning service principal, so there is nothing honest to record. The child assets created by POST /api/v1/assets/{id}/clip and POST /api/v1/assets/{id}/export, and the compatibility encode route (POST /api/v1/encore/encoreJobs), still create assets with createdBy: null even for an authenticated caller, so do not read null as "legacy" or as "no principal was available". IMMUTABLE: the value is the asset's CREATOR and never the last writer — a createdBy member sent in a PATCH /api/v1/assets/{id} body is IGNORED (silently stripped by the request body schema, never a 4xx), and finishing an upload against an existing asset (POST /api/v1/assets/{id}/multipart/{uploadId}/complete, POST /api/v1/assets/{id}/upload-complete) likewise leaves it untouched, so the principal that created the asset and initiated the upload stays recorded even when a different principal completes it.
 
   DELETE /api/v1/assets/{id}
 
@@ -1018,6 +1106,7 @@ Response 201 (application/json)
   "createdAt": "string",
   "updatedAt": "string",
   "slug": "string",
+  "mediaId": "string",
   "description": "string",
   "reviewState": "draft",
   "deleteLock": {
@@ -1040,12 +1129,15 @@ Response 201 (application/json)
         "startedAt": "string"
       }
     ]
-  },
-  "parentId": "string"
+  }
 }
 Field notes- name — Canonical editorial title of the asset. Set on ingest via title (or the legacy name alias) and persisted to descriptive.title; this is the single documented location for title across GET, list, and search responses. There is no separate top-level title field.
+- mediaId — Short, human-quotable permanent identifier: a four-character workspace code (Crockford base32, no I/L/O/U) plus a per-workspace running number, zero-padded to six digits and widening past 999999 — do not assume a fixed total length. Minted server-side on create and never reissued, including after archive or purge. Read-only: a value sent in a create or update body is ignored.
 - sourceSizeBytes — Byte length of the stored source object, as recorded when ingest completed. Omitted — never 0 — when no length was ever recorded for the current object key, e.g. an asset ingested through a finalize path that could not learn the size. A present value always describes the current objectKey.
+- packagedOutputStale — True when the packaged output (manifestUrls, packagedOutput) was produced from an EARLIER encode than the current renditions — set when a re-encode completes and no new package follows it. Omitted (never false) when the two agree. The manifests are left in place and keep playing the previous package; re-run packaging to resolve it, which clears this flag and repoints manifestUrls.
+- tagInfo — Who attached each of the asset's tags, and when — one entry per value in tags, in the same order. Read-only and derived: tags remains the sole source of truth for membership and is unchanged by this field. Absent exactly when tags is absent. Re-adding a tag that is already present does not change its entry. Example: [{"tag":"news","addedBy":"u-42","addedAt":"2026-06-01T09:30:00.000Z"},{"tag":"archive","addedBy":null,"addedAt":null}].
 - retention — Retention window for an archived asset (issue #1034). Present only while status is archived; absent on every other asset.
+- createdBy — Who created the asset, captured once at creation time alongside createdAt. null means no creator was recorded, which on its own does NOT mean the asset was created anonymously. Three cases read null: an asset created before this field existed; an asset created on a path with no resolvable principal; and an asset created through an asset-creating path that does not record a creator yet. The request-bound creation paths record one: POST /api/v1/assets and ingest by URL (POST /api/v1/assets/ingest-url, both the OSC-managed and the external-backend source). Watch-folder ingest records null by design — it runs with no calling principal and its configuration names no owning service principal, so there is nothing honest to record. The child assets created by POST /api/v1/assets/{id}/clip and POST /api/v1/assets/{id}/export, and the compatibility encode route (POST /api/v1/encore/encoreJobs), still create assets with createdBy: null even for an authenticated caller, so do not read null as "legacy" or as "no principal was available". IMMUTABLE: the value is the asset's CREATOR and never the last writer — a createdBy member sent in a PATCH /api/v1/assets/{id} body is IGNORED (silently stripped by the request body schema, never a 4xx), and finishing an upload against an existing asset (POST /api/v1/assets/{id}/multipart/{uploadId}/complete, POST /api/v1/assets/{id}/upload-complete) likewise leaves it untouched, so the principal that created the asset and initiated the upload stays recorded even when a different principal completes it.
 
   GET /api/v1/assets/{id}/comments
 
@@ -1142,7 +1234,49 @@ Response 200 (application/json)
       "string"
     ],
     "reason": "string"
+  },
+  "drm": {
+    "scheme": "cenc",
+    "systems": [
+      {
+        "system": "string",
+        "licenceUrl": "string",
+        "certificateUrl": "string"
+      }
+    ],
+    "keyIds": [
+      "string"
+    ]
   }
+}
+
+  GET /api/v1/assets/{id}/drm
+
+  Parameters
+Name | In | Type | Required
+id | path | string | required
+  Response
+Response 200 (application/json)
+{
+  "status": "pending",
+  "providerId": "string",
+  "scheme": "cenc",
+  "systems": [
+    "string"
+  ],
+  "keyIds": [
+    {
+      "trackGroup": "AUDIO",
+      "keyId": "string"
+    }
+  ],
+  "requestedAt": "string",
+  "licenceUrls": {},
+  "certificateUrl": "string",
+  "protectedAt": "string",
+  "error": "string",
+  "errorCode": "drm_unsupported",
+  "packageJobId": "string"
 }
 
   POST /api/v1/assets/{id}/execute
@@ -1160,7 +1294,15 @@ Request body (application/json)
   "profileParams": {},
   "destinationBucket": "string",
   "destination": "string",
-  "externalBackend": "string"
+  "externalBackend": "string",
+  "drm": {
+    "requested": true,
+    "providerId": "string",
+    "systems": [
+      "string"
+    ],
+    "scheme": "cenc"
+  }
 }
 Field notes- customProfile — REMOVED (issue #1022). Supplying this field is rejected with a 400. An encoding ladder cannot be submitted inline: the transcoding service resolves a profile by NAME against its own profile index, so an inline outputs array could never reach the encoder — it used to be validated and then discarded. Register the ladder as a profile (POST /api/v1/profiles) and pass its name as profile.
 
@@ -1323,6 +1465,7 @@ Response 201 (application/json)
   "createdAt": "string",
   "updatedAt": "string",
   "slug": "string",
+  "mediaId": "string",
   "description": "string",
   "reviewState": "draft",
   "deleteLock": {
@@ -1345,12 +1488,15 @@ Response 201 (application/json)
         "startedAt": "string"
       }
     ]
-  },
-  "parentId": "string"
+  }
 }
 Field notes- name — Canonical editorial title of the asset. Set on ingest via title (or the legacy name alias) and persisted to descriptive.title; this is the single documented location for title across GET, list, and search responses. There is no separate top-level title field.
+- mediaId — Short, human-quotable permanent identifier: a four-character workspace code (Crockford base32, no I/L/O/U) plus a per-workspace running number, zero-padded to six digits and widening past 999999 — do not assume a fixed total length. Minted server-side on create and never reissued, including after archive or purge. Read-only: a value sent in a create or update body is ignored.
 - sourceSizeBytes — Byte length of the stored source object, as recorded when ingest completed. Omitted — never 0 — when no length was ever recorded for the current object key, e.g. an asset ingested through a finalize path that could not learn the size. A present value always describes the current objectKey.
+- packagedOutputStale — True when the packaged output (manifestUrls, packagedOutput) was produced from an EARLIER encode than the current renditions — set when a re-encode completes and no new package follows it. Omitted (never false) when the two agree. The manifests are left in place and keep playing the previous package; re-run packaging to resolve it, which clears this flag and repoints manifestUrls.
+- tagInfo — Who attached each of the asset's tags, and when — one entry per value in tags, in the same order. Read-only and derived: tags remains the sole source of truth for membership and is unchanged by this field. Absent exactly when tags is absent. Re-adding a tag that is already present does not change its entry. Example: [{"tag":"news","addedBy":"u-42","addedAt":"2026-06-01T09:30:00.000Z"},{"tag":"archive","addedBy":null,"addedAt":null}].
 - retention — Retention window for an archived asset (issue #1034). Present only while status is archived; absent on every other asset.
+- createdBy — Who created the asset, captured once at creation time alongside createdAt. null means no creator was recorded, which on its own does NOT mean the asset was created anonymously. Three cases read null: an asset created before this field existed; an asset created on a path with no resolvable principal; and an asset created through an asset-creating path that does not record a creator yet. The request-bound creation paths record one: POST /api/v1/assets and ingest by URL (POST /api/v1/assets/ingest-url, both the OSC-managed and the external-backend source). Watch-folder ingest records null by design — it runs with no calling principal and its configuration names no owning service principal, so there is nothing honest to record. The child assets created by POST /api/v1/assets/{id}/clip and POST /api/v1/assets/{id}/export, and the compatibility encode route (POST /api/v1/encore/encoreJobs), still create assets with createdBy: null even for an authenticated caller, so do not read null as "legacy" or as "no principal was available". IMMUTABLE: the value is the asset's CREATOR and never the last writer — a createdBy member sent in a PATCH /api/v1/assets/{id} body is IGNORED (silently stripped by the request body schema, never a 4xx), and finishing an upload against an existing asset (POST /api/v1/assets/{id}/multipart/{uploadId}/complete, POST /api/v1/assets/{id}/upload-complete) likewise leaves it untouched, so the principal that created the asset and initiated the upload stays recorded even when a different principal completes it.
 
   GET /api/v1/assets/{id}/external-ids
 
@@ -1406,6 +1552,7 @@ Response 200 (application/json)
   "createdAt": "string",
   "updatedAt": "string",
   "slug": "string",
+  "mediaId": "string",
   "description": "string",
   "reviewState": "draft",
   "deleteLock": {
@@ -1428,12 +1575,15 @@ Response 200 (application/json)
         "startedAt": "string"
       }
     ]
-  },
-  "parentId": "string"
+  }
 }
 Field notes- name — Canonical editorial title of the asset. Set on ingest via title (or the legacy name alias) and persisted to descriptive.title; this is the single documented location for title across GET, list, and search responses. There is no separate top-level title field.
+- mediaId — Short, human-quotable permanent identifier: a four-character workspace code (Crockford base32, no I/L/O/U) plus a per-workspace running number, zero-padded to six digits and widening past 999999 — do not assume a fixed total length. Minted server-side on create and never reissued, including after archive or purge. Read-only: a value sent in a create or update body is ignored.
 - sourceSizeBytes — Byte length of the stored source object, as recorded when ingest completed. Omitted — never 0 — when no length was ever recorded for the current object key, e.g. an asset ingested through a finalize path that could not learn the size. A present value always describes the current objectKey.
+- packagedOutputStale — True when the packaged output (manifestUrls, packagedOutput) was produced from an EARLIER encode than the current renditions — set when a re-encode completes and no new package follows it. Omitted (never false) when the two agree. The manifests are left in place and keep playing the previous package; re-run packaging to resolve it, which clears this flag and repoints manifestUrls.
+- tagInfo — Who attached each of the asset's tags, and when — one entry per value in tags, in the same order. Read-only and derived: tags remains the sole source of truth for membership and is unchanged by this field. Absent exactly when tags is absent. Re-adding a tag that is already present does not change its entry. Example: [{"tag":"news","addedBy":"u-42","addedAt":"2026-06-01T09:30:00.000Z"},{"tag":"archive","addedBy":null,"addedAt":null}].
 - retention — Retention window for an archived asset (issue #1034). Present only while status is archived; absent on every other asset.
+- createdBy — Who created the asset, captured once at creation time alongside createdAt. null means no creator was recorded, which on its own does NOT mean the asset was created anonymously. Three cases read null: an asset created before this field existed; an asset created on a path with no resolvable principal; and an asset created through an asset-creating path that does not record a creator yet. The request-bound creation paths record one: POST /api/v1/assets and ingest by URL (POST /api/v1/assets/ingest-url, both the OSC-managed and the external-backend source). Watch-folder ingest records null by design — it runs with no calling principal and its configuration names no owning service principal, so there is nothing honest to record. The child assets created by POST /api/v1/assets/{id}/clip and POST /api/v1/assets/{id}/export, and the compatibility encode route (POST /api/v1/encore/encoreJobs), still create assets with createdBy: null even for an authenticated caller, so do not read null as "legacy" or as "no principal was available". IMMUTABLE: the value is the asset's CREATOR and never the last writer — a createdBy member sent in a PATCH /api/v1/assets/{id} body is IGNORED (silently stripped by the request body schema, never a 4xx), and finishing an upload against an existing asset (POST /api/v1/assets/{id}/multipart/{uploadId}/complete, POST /api/v1/assets/{id}/upload-complete) likewise leaves it untouched, so the principal that created the asset and initiated the upload stays recorded even when a different principal completes it.
 
   DELETE /api/v1/assets/{id}/external-ids/{namespace}/{externalId}
 
@@ -1531,6 +1681,7 @@ Response 200 (application/json)
   "createdAt": "string",
   "updatedAt": "string",
   "slug": "string",
+  "mediaId": "string",
   "description": "string",
   "reviewState": "draft",
   "deleteLock": {
@@ -1553,12 +1704,15 @@ Response 200 (application/json)
         "startedAt": "string"
       }
     ]
-  },
-  "parentId": "string"
+  }
 }
 Field notes- name — Canonical editorial title of the asset. Set on ingest via title (or the legacy name alias) and persisted to descriptive.title; this is the single documented location for title across GET, list, and search responses. There is no separate top-level title field.
+- mediaId — Short, human-quotable permanent identifier: a four-character workspace code (Crockford base32, no I/L/O/U) plus a per-workspace running number, zero-padded to six digits and widening past 999999 — do not assume a fixed total length. Minted server-side on create and never reissued, including after archive or purge. Read-only: a value sent in a create or update body is ignored.
 - sourceSizeBytes — Byte length of the stored source object, as recorded when ingest completed. Omitted — never 0 — when no length was ever recorded for the current object key, e.g. an asset ingested through a finalize path that could not learn the size. A present value always describes the current objectKey.
+- packagedOutputStale — True when the packaged output (manifestUrls, packagedOutput) was produced from an EARLIER encode than the current renditions — set when a re-encode completes and no new package follows it. Omitted (never false) when the two agree. The manifests are left in place and keep playing the previous package; re-run packaging to resolve it, which clears this flag and repoints manifestUrls.
+- tagInfo — Who attached each of the asset's tags, and when — one entry per value in tags, in the same order. Read-only and derived: tags remains the sole source of truth for membership and is unchanged by this field. Absent exactly when tags is absent. Re-adding a tag that is already present does not change its entry. Example: [{"tag":"news","addedBy":"u-42","addedAt":"2026-06-01T09:30:00.000Z"},{"tag":"archive","addedBy":null,"addedAt":null}].
 - retention — Retention window for an archived asset (issue #1034). Present only while status is archived; absent on every other asset.
+- createdBy — Who created the asset, captured once at creation time alongside createdAt. null means no creator was recorded, which on its own does NOT mean the asset was created anonymously. Three cases read null: an asset created before this field existed; an asset created on a path with no resolvable principal; and an asset created through an asset-creating path that does not record a creator yet. The request-bound creation paths record one: POST /api/v1/assets and ingest by URL (POST /api/v1/assets/ingest-url, both the OSC-managed and the external-backend source). Watch-folder ingest records null by design — it runs with no calling principal and its configuration names no owning service principal, so there is nothing honest to record. The child assets created by POST /api/v1/assets/{id}/clip and POST /api/v1/assets/{id}/export, and the compatibility encode route (POST /api/v1/encore/encoreJobs), still create assets with createdBy: null even for an authenticated caller, so do not read null as "legacy" or as "no principal was available". IMMUTABLE: the value is the asset's CREATOR and never the last writer — a createdBy member sent in a PATCH /api/v1/assets/{id} body is IGNORED (silently stripped by the request body schema, never a 4xx), and finishing an upload against an existing asset (POST /api/v1/assets/{id}/multipart/{uploadId}/complete, POST /api/v1/assets/{id}/upload-complete) likewise leaves it untouched, so the principal that created the asset and initiated the upload stays recorded even when a different principal completes it.
 
   DELETE /api/v1/assets/{id}/lock
 
@@ -1582,6 +1736,7 @@ Response 200 (application/json)
   "createdAt": "string",
   "updatedAt": "string",
   "slug": "string",
+  "mediaId": "string",
   "description": "string",
   "reviewState": "draft",
   "deleteLock": {
@@ -1604,12 +1759,15 @@ Response 200 (application/json)
         "startedAt": "string"
       }
     ]
-  },
-  "parentId": "string"
+  }
 }
 Field notes- name — Canonical editorial title of the asset. Set on ingest via title (or the legacy name alias) and persisted to descriptive.title; this is the single documented location for title across GET, list, and search responses. There is no separate top-level title field.
+- mediaId — Short, human-quotable permanent identifier: a four-character workspace code (Crockford base32, no I/L/O/U) plus a per-workspace running number, zero-padded to six digits and widening past 999999 — do not assume a fixed total length. Minted server-side on create and never reissued, including after archive or purge. Read-only: a value sent in a create or update body is ignored.
 - sourceSizeBytes — Byte length of the stored source object, as recorded when ingest completed. Omitted — never 0 — when no length was ever recorded for the current object key, e.g. an asset ingested through a finalize path that could not learn the size. A present value always describes the current objectKey.
+- packagedOutputStale — True when the packaged output (manifestUrls, packagedOutput) was produced from an EARLIER encode than the current renditions — set when a re-encode completes and no new package follows it. Omitted (never false) when the two agree. The manifests are left in place and keep playing the previous package; re-run packaging to resolve it, which clears this flag and repoints manifestUrls.
+- tagInfo — Who attached each of the asset's tags, and when — one entry per value in tags, in the same order. Read-only and derived: tags remains the sole source of truth for membership and is unchanged by this field. Absent exactly when tags is absent. Re-adding a tag that is already present does not change its entry. Example: [{"tag":"news","addedBy":"u-42","addedAt":"2026-06-01T09:30:00.000Z"},{"tag":"archive","addedBy":null,"addedAt":null}].
 - retention — Retention window for an archived asset (issue #1034). Present only while status is archived; absent on every other asset.
+- createdBy — Who created the asset, captured once at creation time alongside createdAt. null means no creator was recorded, which on its own does NOT mean the asset was created anonymously. Three cases read null: an asset created before this field existed; an asset created on a path with no resolvable principal; and an asset created through an asset-creating path that does not record a creator yet. The request-bound creation paths record one: POST /api/v1/assets and ingest by URL (POST /api/v1/assets/ingest-url, both the OSC-managed and the external-backend source). Watch-folder ingest records null by design — it runs with no calling principal and its configuration names no owning service principal, so there is nothing honest to record. The child assets created by POST /api/v1/assets/{id}/clip and POST /api/v1/assets/{id}/export, and the compatibility encode route (POST /api/v1/encore/encoreJobs), still create assets with createdBy: null even for an authenticated caller, so do not read null as "legacy" or as "no principal was available". IMMUTABLE: the value is the asset's CREATOR and never the last writer — a createdBy member sent in a PATCH /api/v1/assets/{id} body is IGNORED (silently stripped by the request body schema, never a 4xx), and finishing an upload against an existing asset (POST /api/v1/assets/{id}/multipart/{uploadId}/complete, POST /api/v1/assets/{id}/upload-complete) likewise leaves it untouched, so the principal that created the asset and initiated the upload stays recorded even when a different principal completes it.
 
   PUT /api/v1/assets/{id}/metadata
 
@@ -1639,6 +1797,7 @@ Response 200 (application/json)
   "createdAt": "string",
   "updatedAt": "string",
   "slug": "string",
+  "mediaId": "string",
   "description": "string",
   "reviewState": "draft",
   "deleteLock": {
@@ -1661,12 +1820,15 @@ Response 200 (application/json)
         "startedAt": "string"
       }
     ]
-  },
-  "parentId": "string"
+  }
 }
 Field notes- name — Canonical editorial title of the asset. Set on ingest via title (or the legacy name alias) and persisted to descriptive.title; this is the single documented location for title across GET, list, and search responses. There is no separate top-level title field.
+- mediaId — Short, human-quotable permanent identifier: a four-character workspace code (Crockford base32, no I/L/O/U) plus a per-workspace running number, zero-padded to six digits and widening past 999999 — do not assume a fixed total length. Minted server-side on create and never reissued, including after archive or purge. Read-only: a value sent in a create or update body is ignored.
 - sourceSizeBytes — Byte length of the stored source object, as recorded when ingest completed. Omitted — never 0 — when no length was ever recorded for the current object key, e.g. an asset ingested through a finalize path that could not learn the size. A present value always describes the current objectKey.
+- packagedOutputStale — True when the packaged output (manifestUrls, packagedOutput) was produced from an EARLIER encode than the current renditions — set when a re-encode completes and no new package follows it. Omitted (never false) when the two agree. The manifests are left in place and keep playing the previous package; re-run packaging to resolve it, which clears this flag and repoints manifestUrls.
+- tagInfo — Who attached each of the asset's tags, and when — one entry per value in tags, in the same order. Read-only and derived: tags remains the sole source of truth for membership and is unchanged by this field. Absent exactly when tags is absent. Re-adding a tag that is already present does not change its entry. Example: [{"tag":"news","addedBy":"u-42","addedAt":"2026-06-01T09:30:00.000Z"},{"tag":"archive","addedBy":null,"addedAt":null}].
 - retention — Retention window for an archived asset (issue #1034). Present only while status is archived; absent on every other asset.
+- createdBy — Who created the asset, captured once at creation time alongside createdAt. null means no creator was recorded, which on its own does NOT mean the asset was created anonymously. Three cases read null: an asset created before this field existed; an asset created on a path with no resolvable principal; and an asset created through an asset-creating path that does not record a creator yet. The request-bound creation paths record one: POST /api/v1/assets and ingest by URL (POST /api/v1/assets/ingest-url, both the OSC-managed and the external-backend source). Watch-folder ingest records null by design — it runs with no calling principal and its configuration names no owning service principal, so there is nothing honest to record. The child assets created by POST /api/v1/assets/{id}/clip and POST /api/v1/assets/{id}/export, and the compatibility encode route (POST /api/v1/encore/encoreJobs), still create assets with createdBy: null even for an authenticated caller, so do not read null as "legacy" or as "no principal was available". IMMUTABLE: the value is the asset's CREATOR and never the last writer — a createdBy member sent in a PATCH /api/v1/assets/{id} body is IGNORED (silently stripped by the request body schema, never a 4xx), and finishing an upload against an existing asset (POST /api/v1/assets/{id}/multipart/{uploadId}/complete, POST /api/v1/assets/{id}/upload-complete) likewise leaves it untouched, so the principal that created the asset and initiated the upload stays recorded even when a different principal completes it.
 
   POST /api/v1/assets/{id}/multipart/initiate
 
@@ -1750,7 +1912,15 @@ Request body (application/json)
 {
   "encoreJobId": "string",
   "destinationBucket": "string",
-  "destination": "string"
+  "destination": "string",
+  "drm": {
+    "requested": true,
+    "providerId": "string",
+    "systems": [
+      "string"
+    ],
+    "scheme": "cenc"
+  }
 }
 
   Response
@@ -1841,6 +2011,7 @@ Response 200 (application/json)
   "createdAt": "string",
   "updatedAt": "string",
   "slug": "string",
+  "mediaId": "string",
   "description": "string",
   "reviewState": "draft",
   "deleteLock": {
@@ -1863,12 +2034,15 @@ Response 200 (application/json)
         "startedAt": "string"
       }
     ]
-  },
-  "parentId": "string"
+  }
 }
 Field notes- name — Canonical editorial title of the asset. Set on ingest via title (or the legacy name alias) and persisted to descriptive.title; this is the single documented location for title across GET, list, and search responses. There is no separate top-level title field.
+- mediaId — Short, human-quotable permanent identifier: a four-character workspace code (Crockford base32, no I/L/O/U) plus a per-workspace running number, zero-padded to six digits and widening past 999999 — do not assume a fixed total length. Minted server-side on create and never reissued, including after archive or purge. Read-only: a value sent in a create or update body is ignored.
 - sourceSizeBytes — Byte length of the stored source object, as recorded when ingest completed. Omitted — never 0 — when no length was ever recorded for the current object key, e.g. an asset ingested through a finalize path that could not learn the size. A present value always describes the current objectKey.
+- packagedOutputStale — True when the packaged output (manifestUrls, packagedOutput) was produced from an EARLIER encode than the current renditions — set when a re-encode completes and no new package follows it. Omitted (never false) when the two agree. The manifests are left in place and keep playing the previous package; re-run packaging to resolve it, which clears this flag and repoints manifestUrls.
+- tagInfo — Who attached each of the asset's tags, and when — one entry per value in tags, in the same order. Read-only and derived: tags remains the sole source of truth for membership and is unchanged by this field. Absent exactly when tags is absent. Re-adding a tag that is already present does not change its entry. Example: [{"tag":"news","addedBy":"u-42","addedAt":"2026-06-01T09:30:00.000Z"},{"tag":"archive","addedBy":null,"addedAt":null}].
 - retention — Retention window for an archived asset (issue #1034). Present only while status is archived; absent on every other asset.
+- createdBy — Who created the asset, captured once at creation time alongside createdAt. null means no creator was recorded, which on its own does NOT mean the asset was created anonymously. Three cases read null: an asset created before this field existed; an asset created on a path with no resolvable principal; and an asset created through an asset-creating path that does not record a creator yet. The request-bound creation paths record one: POST /api/v1/assets and ingest by URL (POST /api/v1/assets/ingest-url, both the OSC-managed and the external-backend source). Watch-folder ingest records null by design — it runs with no calling principal and its configuration names no owning service principal, so there is nothing honest to record. The child assets created by POST /api/v1/assets/{id}/clip and POST /api/v1/assets/{id}/export, and the compatibility encode route (POST /api/v1/encore/encoreJobs), still create assets with createdBy: null even for an authenticated caller, so do not read null as "legacy" or as "no principal was available". IMMUTABLE: the value is the asset's CREATOR and never the last writer — a createdBy member sent in a PATCH /api/v1/assets/{id} body is IGNORED (silently stripped by the request body schema, never a 4xx), and finishing an upload against an existing asset (POST /api/v1/assets/{id}/multipart/{uploadId}/complete, POST /api/v1/assets/{id}/upload-complete) likewise leaves it untouched, so the principal that created the asset and initiated the upload stays recorded even when a different principal completes it.
 
   GET /api/v1/assets/{id}/review-state
 
@@ -1918,6 +2092,7 @@ Response 200 (application/json)
   "createdAt": "string",
   "updatedAt": "string",
   "slug": "string",
+  "mediaId": "string",
   "description": "string",
   "reviewState": "draft",
   "deleteLock": {
@@ -1940,12 +2115,15 @@ Response 200 (application/json)
         "startedAt": "string"
       }
     ]
-  },
-  "parentId": "string"
+  }
 }
 Field notes- name — Canonical editorial title of the asset. Set on ingest via title (or the legacy name alias) and persisted to descriptive.title; this is the single documented location for title across GET, list, and search responses. There is no separate top-level title field.
+- mediaId — Short, human-quotable permanent identifier: a four-character workspace code (Crockford base32, no I/L/O/U) plus a per-workspace running number, zero-padded to six digits and widening past 999999 — do not assume a fixed total length. Minted server-side on create and never reissued, including after archive or purge. Read-only: a value sent in a create or update body is ignored.
 - sourceSizeBytes — Byte length of the stored source object, as recorded when ingest completed. Omitted — never 0 — when no length was ever recorded for the current object key, e.g. an asset ingested through a finalize path that could not learn the size. A present value always describes the current objectKey.
+- packagedOutputStale — True when the packaged output (manifestUrls, packagedOutput) was produced from an EARLIER encode than the current renditions — set when a re-encode completes and no new package follows it. Omitted (never false) when the two agree. The manifests are left in place and keep playing the previous package; re-run packaging to resolve it, which clears this flag and repoints manifestUrls.
+- tagInfo — Who attached each of the asset's tags, and when — one entry per value in tags, in the same order. Read-only and derived: tags remains the sole source of truth for membership and is unchanged by this field. Absent exactly when tags is absent. Re-adding a tag that is already present does not change its entry. Example: [{"tag":"news","addedBy":"u-42","addedAt":"2026-06-01T09:30:00.000Z"},{"tag":"archive","addedBy":null,"addedAt":null}].
 - retention — Retention window for an archived asset (issue #1034). Present only while status is archived; absent on every other asset.
+- createdBy — Who created the asset, captured once at creation time alongside createdAt. null means no creator was recorded, which on its own does NOT mean the asset was created anonymously. Three cases read null: an asset created before this field existed; an asset created on a path with no resolvable principal; and an asset created through an asset-creating path that does not record a creator yet. The request-bound creation paths record one: POST /api/v1/assets and ingest by URL (POST /api/v1/assets/ingest-url, both the OSC-managed and the external-backend source). Watch-folder ingest records null by design — it runs with no calling principal and its configuration names no owning service principal, so there is nothing honest to record. The child assets created by POST /api/v1/assets/{id}/clip and POST /api/v1/assets/{id}/export, and the compatibility encode route (POST /api/v1/encore/encoreJobs), still create assets with createdBy: null even for an authenticated caller, so do not read null as "legacy" or as "no principal was available". IMMUTABLE: the value is the asset's CREATOR and never the last writer — a createdBy member sent in a PATCH /api/v1/assets/{id} body is IGNORED (silently stripped by the request body schema, never a 4xx), and finishing an upload against an existing asset (POST /api/v1/assets/{id}/multipart/{uploadId}/complete, POST /api/v1/assets/{id}/upload-complete) likewise leaves it untouched, so the principal that created the asset and initiated the upload stays recorded even when a different principal completes it.
 
   GET /api/v1/assets/{id}/storage-usage
 
@@ -2039,9 +2217,12 @@ Response 204 (application/json)
 
   Add a tag to an asset.
 
+  Attach one or more tags to the asset. Existing tags are kept and the resulting list is deduplicated (first-seen order), so the call is idempotent. Every tag that is NEW on the asset records who attached it and when; a tag that is already present keeps the provenance it has. The actor is the end-user id forwarded in X-User-Id by a trusted fronting service, or otherwise the authenticated deployment principal. Read the result back as tagInfo on any asset read.
+
   Parameters
-Name | In | Type | Required
-id | path | string | required
+Name | In | Type | Required | Description
+id | path | string | required |
+x-user-id | header | string | optional | End-user identity a TRUSTED fronting service (e.g. a back-end-for-frontend) asserts on behalf of the person acting, recorded as tagInfo[].addedBy for every tag this request attaches. Honoured only when the deployment declares its fronting layer trusted (OVC_TRUST_ROLE_HEADER=true); a direct caller's value is stripped at the trust boundary and the authenticated deployment principal is recorded instead. An absent, or invalid, value is ignored rather than rejected — it never fails the tag write. Example: u-42.
   Request
 Request body (application/json)
 {
@@ -2067,6 +2248,7 @@ Response 200 (application/json)
   "createdAt": "string",
   "updatedAt": "string",
   "slug": "string",
+  "mediaId": "string",
   "description": "string",
   "reviewState": "draft",
   "deleteLock": {
@@ -2089,12 +2271,15 @@ Response 200 (application/json)
         "startedAt": "string"
       }
     ]
-  },
-  "parentId": "string"
+  }
 }
 Field notes- name — Canonical editorial title of the asset. Set on ingest via title (or the legacy name alias) and persisted to descriptive.title; this is the single documented location for title across GET, list, and search responses. There is no separate top-level title field.
+- mediaId — Short, human-quotable permanent identifier: a four-character workspace code (Crockford base32, no I/L/O/U) plus a per-workspace running number, zero-padded to six digits and widening past 999999 — do not assume a fixed total length. Minted server-side on create and never reissued, including after archive or purge. Read-only: a value sent in a create or update body is ignored.
 - sourceSizeBytes — Byte length of the stored source object, as recorded when ingest completed. Omitted — never 0 — when no length was ever recorded for the current object key, e.g. an asset ingested through a finalize path that could not learn the size. A present value always describes the current objectKey.
+- packagedOutputStale — True when the packaged output (manifestUrls, packagedOutput) was produced from an EARLIER encode than the current renditions — set when a re-encode completes and no new package follows it. Omitted (never false) when the two agree. The manifests are left in place and keep playing the previous package; re-run packaging to resolve it, which clears this flag and repoints manifestUrls.
+- tagInfo — Who attached each of the asset's tags, and when — one entry per value in tags, in the same order. Read-only and derived: tags remains the sole source of truth for membership and is unchanged by this field. Absent exactly when tags is absent. Re-adding a tag that is already present does not change its entry. Example: [{"tag":"news","addedBy":"u-42","addedAt":"2026-06-01T09:30:00.000Z"},{"tag":"archive","addedBy":null,"addedAt":null}].
 - retention — Retention window for an archived asset (issue #1034). Present only while status is archived; absent on every other asset.
+- createdBy — Who created the asset, captured once at creation time alongside createdAt. null means no creator was recorded, which on its own does NOT mean the asset was created anonymously. Three cases read null: an asset created before this field existed; an asset created on a path with no resolvable principal; and an asset created through an asset-creating path that does not record a creator yet. The request-bound creation paths record one: POST /api/v1/assets and ingest by URL (POST /api/v1/assets/ingest-url, both the OSC-managed and the external-backend source). Watch-folder ingest records null by design — it runs with no calling principal and its configuration names no owning service principal, so there is nothing honest to record. The child assets created by POST /api/v1/assets/{id}/clip and POST /api/v1/assets/{id}/export, and the compatibility encode route (POST /api/v1/encore/encoreJobs), still create assets with createdBy: null even for an authenticated caller, so do not read null as "legacy" or as "no principal was available". IMMUTABLE: the value is the asset's CREATOR and never the last writer — a createdBy member sent in a PATCH /api/v1/assets/{id} body is IGNORED (silently stripped by the request body schema, never a 4xx), and finishing an upload against an existing asset (POST /api/v1/assets/{id}/multipart/{uploadId}/complete, POST /api/v1/assets/{id}/upload-complete) likewise leaves it untouched, so the principal that created the asset and initiated the upload stays recorded even when a different principal completes it.
 
   DELETE /api/v1/assets/{id}/tags/{tag}
 
@@ -2121,6 +2306,7 @@ Response 200 (application/json)
   "createdAt": "string",
   "updatedAt": "string",
   "slug": "string",
+  "mediaId": "string",
   "description": "string",
   "reviewState": "draft",
   "deleteLock": {
@@ -2143,12 +2329,15 @@ Response 200 (application/json)
         "startedAt": "string"
       }
     ]
-  },
-  "parentId": "string"
+  }
 }
 Field notes- name — Canonical editorial title of the asset. Set on ingest via title (or the legacy name alias) and persisted to descriptive.title; this is the single documented location for title across GET, list, and search responses. There is no separate top-level title field.
+- mediaId — Short, human-quotable permanent identifier: a four-character workspace code (Crockford base32, no I/L/O/U) plus a per-workspace running number, zero-padded to six digits and widening past 999999 — do not assume a fixed total length. Minted server-side on create and never reissued, including after archive or purge. Read-only: a value sent in a create or update body is ignored.
 - sourceSizeBytes — Byte length of the stored source object, as recorded when ingest completed. Omitted — never 0 — when no length was ever recorded for the current object key, e.g. an asset ingested through a finalize path that could not learn the size. A present value always describes the current objectKey.
+- packagedOutputStale — True when the packaged output (manifestUrls, packagedOutput) was produced from an EARLIER encode than the current renditions — set when a re-encode completes and no new package follows it. Omitted (never false) when the two agree. The manifests are left in place and keep playing the previous package; re-run packaging to resolve it, which clears this flag and repoints manifestUrls.
+- tagInfo — Who attached each of the asset's tags, and when — one entry per value in tags, in the same order. Read-only and derived: tags remains the sole source of truth for membership and is unchanged by this field. Absent exactly when tags is absent. Re-adding a tag that is already present does not change its entry. Example: [{"tag":"news","addedBy":"u-42","addedAt":"2026-06-01T09:30:00.000Z"},{"tag":"archive","addedBy":null,"addedAt":null}].
 - retention — Retention window for an archived asset (issue #1034). Present only while status is archived; absent on every other asset.
+- createdBy — Who created the asset, captured once at creation time alongside createdAt. null means no creator was recorded, which on its own does NOT mean the asset was created anonymously. Three cases read null: an asset created before this field existed; an asset created on a path with no resolvable principal; and an asset created through an asset-creating path that does not record a creator yet. The request-bound creation paths record one: POST /api/v1/assets and ingest by URL (POST /api/v1/assets/ingest-url, both the OSC-managed and the external-backend source). Watch-folder ingest records null by design — it runs with no calling principal and its configuration names no owning service principal, so there is nothing honest to record. The child assets created by POST /api/v1/assets/{id}/clip and POST /api/v1/assets/{id}/export, and the compatibility encode route (POST /api/v1/encore/encoreJobs), still create assets with createdBy: null even for an authenticated caller, so do not read null as "legacy" or as "no principal was available". IMMUTABLE: the value is the asset's CREATOR and never the last writer — a createdBy member sent in a PATCH /api/v1/assets/{id} body is IGNORED (silently stripped by the request body schema, never a 4xx), and finishing an upload against an existing asset (POST /api/v1/assets/{id}/multipart/{uploadId}/complete, POST /api/v1/assets/{id}/upload-complete) likewise leaves it untouched, so the principal that created the asset and initiated the upload stays recorded even when a different principal completes it.
 
   GET /api/v1/assets/{id}/thumbnails
 
@@ -2195,9 +2384,10 @@ Response 200 (application/json)
   Get a single extracted thumbnail.
 
   Parameters
-Name | In | Type | Required
-id | path | string | required
-index | path | string | required
+Name | In | Type | Required | Description
+size | query | string (small, medium, full) | optional | Which rendition of the thumbnail at this index to serve: small (360px wide), medium (1280px wide), or full — the unscaled extracted frame, and the default. Scaled renditions exist only for assets whose extraction ran with THUMBNAIL_MULTI_SIZE=true (issue #1303). When the requested size was never recorded for this frame (older assets, or a partial extraction) the FULL-size object is served instead and the response is still 200 — a missing size is never a 404. An unrecognised value is rejected with 400.
+id | path | string | required |
+index | path | string | required |
   Response
 Response 200
 (no body)
@@ -2205,9 +2395,10 @@ Response 200
   GET /api/v1/assets/{id}/thumbnails/{index}/url
 
   Parameters
-Name | In | Type | Required
-id | path | string | required
-index | path | string | required
+Name | In | Type | Required | Description
+size | query | string (small, medium, full) | optional | Which rendition of the thumbnail at this index to serve: small (360px wide), medium (1280px wide), or full — the unscaled extracted frame, and the default. Scaled renditions exist only for assets whose extraction ran with THUMBNAIL_MULTI_SIZE=true (issue #1303). When the requested size was never recorded for this frame (older assets, or a partial extraction) the FULL-size object is served instead and the response is still 200 — a missing size is never a 404. An unrecognised value is rejected with 400.
+id | path | string | required |
+index | path | string | required |
   Response
 Response 200 (application/json)
 {
@@ -2216,7 +2407,8 @@ Response 200 (application/json)
   "objectKey": "string",
   "url": "string",
   "expiresAt": "string",
-  "expiresInSeconds": 0
+  "expiresInSeconds": 0,
+  "size": "small"
 }
 
   GET /api/v1/assets/{id}/tracks
@@ -2370,6 +2562,7 @@ Response 200 (application/json)
       "createdAt": "string",
       "updatedAt": "string",
       "slug": "string",
+      "mediaId": "string",
       "description": "string",
       "reviewState": "draft",
       "deleteLock": {
@@ -2387,12 +2580,56 @@ Response 200 (application/json)
           "thumbnails": null
         },
         "rehydrating": []
-      },
-      "parentId": "string"
+      }
     }
   ],
   "versionGroupId": "string"
 }
+
+  GET /api/v1/assets/{id}/waveform
+
+  Parameters
+Name | In | Type | Required
+id | path | string | required
+  Response
+Response 200 (application/json)
+{
+  "assetId": "string",
+  "streams": [
+    {
+      "index": 0,
+      "codec": "string",
+      "channels": 0,
+      "sampleRateHz": 0,
+      "frameRational": {
+        "num": 0,
+        "den": 0
+      },
+      "analysisRateHz": 0,
+      "samplesPerFrame": 0,
+      "generatedAt": "string",
+      "tiers": [
+        {
+          "tier": null,
+          "bucketCount": null,
+          "url": null
+        }
+      ],
+      "channelLayout": "string"
+    }
+  ]
+}
+
+  GET /api/v1/assets/{id}/waveform/{stream}/{tier}
+
+  Parameters
+Name | In | Type | Required
+id | path | string | required
+stream | path | string | required
+tier | path | string | required
+  Response
+Response 200
+(no body)
 
 ---
 
@@ -2588,6 +2825,7 @@ Response 200 (application/json)
   "updatedAt": "string",
   "assetName": "string"
 }
+Field notes- status — Execution status. failed covers BOTH a run that broke and a run that was cancelled by hand — cancelling settles the run as failed because these three values are the whole enum. To tell them apart, look for errorDetail.code = "cancelled" on the steps the cancel settled; a cancelled run is a stop, not an error.
 
   DELETE /api/v1/pipelines/{executionId}
 
@@ -2633,6 +2871,7 @@ Response 200 (application/json)
   "updatedAt": "string",
   "assetName": "string"
 }
+Field notes- status — Execution status. failed covers BOTH a run that broke and a run that was cancelled by hand — cancelling settles the run as failed because these three values are the whole enum. To tell them apart, look for errorDetail.code = "cancelled" on the steps the cancel settled; a cancelled run is a stop, not an error.
 
 ---
 
@@ -2941,18 +3180,22 @@ Search
 
   Full-text and metadata search across assets (canonical). Combines exact filters (`tags`, `mimeType`, `metadata.<key>`, `tamsFlowId`, `tamsTimerange`) with free-text `q`, all ANDed, paginated.
 
-  The single canonical search endpoint. Combines an exact-filter tier (tags, mimeType, metadata.<key>, tamsFlowId, tamsTimerange) with a free-text tier (q, matched case-insensitively over name and description). All filters are ANDed; omit them all to list every asset and collection in the workspace. Both assets AND collections are searched (issue #561): a collection matches on its name/description/tags and its open custom bag (via metadata.<key>). Asset-only filters (mimeType, tamsFlowId, tamsTimerange) never match a collection. Asset hits and collection hits are returned in separate arrays and each carries a type discriminator ('asset' | 'collection') so they are unambiguously distinguishable. mimeType filters on the extracted container format and accepts either a container token (mp4) or a common media MIME type (video/mp4), which is resolved onto the container family it names (issue #822). Results are paginated via page/pageSize and returned as { assets, collections, total, collectionTotal, page }. The exact-filter tier also carries status (exact lifecycle match, asset-only) and an inclusive created-at range from/to (issue #833); both are applied to the whole matched set before pagination, so they narrow total and every page rather than the page in hand. Results are ALWAYS CURRENT and there is no reindex step (issue #929): this endpoint reads the stored assets and collections per request rather than consulting a separately maintained index, so an edit made through PATCH /api/v1/assets/{id} or PATCH /api/v1/collections/{id} — a rename included — is reflected by the next search with nothing called in between. An asset hit that is archived additionally carries the derived read-only retention window (issue #1034) — archivedAt/purgeAfter/retentionMs, identical in shape and meaning to the member on GET /api/v1/assets/{id} — so ?status=archived answers "when may this be purged?" without a second call. The member is absent on every non-archived hit.
+  The single canonical search endpoint. Combines an exact-filter tier (tags, mimeType, metadata.<key>, tamsFlowId, tamsTimerange) with a free-text tier (q, matched case-insensitively over name and description). All filters are ANDed; omit them all to list every asset and collection in the workspace. Both assets AND collections are searched (issue #561): a collection matches on its name/description/tags and its open custom bag (via metadata.<key>). Asset-only filters (mimeType, tamsFlowId, tamsTimerange) never match a collection. Asset hits and collection hits are returned in separate arrays and each carries a type discriminator ('asset' | 'collection') so they are unambiguously distinguishable. mimeType filters on the extracted container format and accepts either a container token (mp4) or a common media MIME type (video/mp4), which is resolved onto the container family it names (issue #822). Results are paginated via page/pageSize and returned as { assets, collections, total, collectionTotal, page }. The exact-filter tier also carries status (exact lifecycle match, asset-only) and an inclusive created-at range from/to (issue #833); both are applied to the whole matched set before pagination, so they narrow total and every page rather than the page in hand. Results are ALWAYS CURRENT and there is no reindex step (issue #929): this endpoint reads the stored assets and collections per request rather than consulting a separately maintained index, so an edit made through PATCH /api/v1/assets/{id} or PATCH /api/v1/collections/{id} — a rename included — is reflected by the next search with nothing called in between. An asset hit that is archived additionally carries the derived read-only retention window (issue #1034) — archivedAt/purgeAfter/retentionMs, identical in shape and meaning to the member on GET /api/v1/assets/{id} — so ?status=archived answers "when may this be purged?" without a second call. The member is absent on every non-archived hit. MEDIA ID (ADR-028, issue #1368): an asset is findable by its human-quotable Media ID two ways — ?mediaId= (an exact-equality filter in the exact-filter tier, asset-only) and ?q= when the free-text term IS a complete Media ID, which matches that asset by exact equality in addition to the usual name/description substring match. Both accept the identifier in ANY case and with the hyphen omitted, and both are exact: a partial Media ID matches nothing, because an identifier lookup must not answer with a near-miss asset. Matching is scoped to the caller's workspace, so a Media ID minted in another workspace never appears in these results. An asset created before Media IDs existed carries none until the backfill runs and cannot be found this way. CREATOR (issue #1371): createdBy filters the asset hits by the immutable creator recorded on each asset. It is REPEATABLE and repeated values combine as OR — ?createdBy=u-1 returns only that principal's assets, ?createdBy=u-1&createdBy=u-2 the assets of either — while still being ANDed with every other filter. Matching is exact and case-sensitive on createdBy.id; an asset whose createdBy is null never matches, and there is no filter for "no recorded creator". Asset-only, like status: a collection has no creator, so supplying it excludes all collection hits. SORTING (issue #1356): sort (title | createdAt | updatedAt | duration) with order (asc | desc) orders the ASSET hits server-side over the whole matched set before pagination, so ?sort=title&order=asc&page=2 returns exactly the titles that follow page 1 and no asset appears on two pages (ties break on the asset id). title compares case-insensitively; an asset with no extracted duration sorts last in both directions. Omitting sort leaves the existing order untouched, and collection hits keep their own placement either way.
 
   Parameters
 Name | In | Type | Required | Description
-q | query | string | optional | Case-insensitive free-text query matched against the asset title (the canonical name field, persisted at descriptive.title) and description. Matches title whether the client set it through the ingest title field or the legacy name alias (issue #347).
+q | query | string | optional | Case- and accent-insensitive free-text query matched against the asset title (the canonical name field, persisted at descriptive.title) and description. Matches title whether the client set it through the ingest title field or the legacy name alias (issue #347). Accents are ignored on both sides of the comparison, so cafe finds Café, muller finds Müller and ole finds Olé (and the reverse: an accented query finds the unaccented title). EXCEPTION: å, ä and ö are letters of their own, not accented a/o — a never matches å/ä and o never matches ö, in either direction. Composition does not matter: a query and a title that differ only in Unicode normal form (NFC vs NFD) match (issue #1406). An all-ASCII query over ASCII content answers exactly the set it did before. This applies to the canonical endpoint only; the deprecated GET /api/v1/assets/search alias is case-insensitive but NOT accent-insensitive. A term that is a COMPLETE Media ID (A7KD-000001, in any case, hyphen optional) additionally matches the asset carrying it by exact equality, so pasting a quoted Media ID here finds that asset (ADR-028). A partial Media ID matches nothing: an identifier lookup is exact, never a prefix or substring match.
+mediaId | query | string | optional | Exact-match Media ID filter (<CODE>-<NUMBER>, e.g. A7KD-000001). Case-insensitive and the hyphen may be omitted; the code half folds the Crockford homoglyphs I/L to 1 and O to 0. Exact equality only — never a partial or prefix match — and applied independently of q. Asset-only: supplying it excludes all collection hits, since a collection is never minted a Media ID. A value that is not a Media ID is rejected with 400 invalid_media_id. For a single-asset lookup prefer GET /api/v1/assets/by-media-id/{mediaId}, which answers 404 when nothing carries it.
 tags | query | string | optional |
 mimeType | query | string | optional | Container-format filter, matched against the probe-extracted technicalMetadata.containerFormat. Accepts either a bare container token (mp4, mov, webm, matroska) or a common media MIME type (video/mp4), which is resolved onto the ffprobe container family it names — so video/mp4 matches an asset stored as mov,mp4,m4a (issue #822). Matching is case-insensitive and per family token. A MIME-shaped value that neither maps to a container family nor names a content type this API accepts on upload can never match any asset, and is rejected with 400 unsupported_mime_type rather than silently returning an empty result set.
 status | query | string (uploading, processing, ready, failed, archived) | optional | Exact-match lifecycle status filter, identical in accepted values and match semantics to GET /api/v1/assets/?status=. Applied independently of q, so the same status answers the same asset set with or without a free-text term. Asset-only: supplying it excludes all collection hits, since a collection has no lifecycle status.
+createdBy | query | string | optional | Filter the asset hits by WHO created them: exact, case-sensitive equality against createdBy.id on the hit (the immutable creator recorded at creation time). REPEATABLE, and repeated values combine as OR: ?createdBy=u-1 returns only that principal's assets, ?createdBy=u-1&createdBy=u-2 returns the assets of either. The parameter is ANDed with every other filter, so combining it with q, status or a date range narrows within one creator. Values are NOT comma-separated — a principal id is an opaque string this API does not own, so a comma is part of the value; repeat the parameter instead. An asset whose createdBy is null NEVER matches: no creator was recorded for it, which is not an answer to "created by this principal" (that covers assets created before the field existed, assets created with no resolvable principal, and the creation paths that do not record a creator yet). There is no filter for "no recorded creator". Asset-only: supplying it excludes all collection hits, since a collection has no creator. Applied to the whole matched set before pagination, so it narrows total and every page. At most 50 values per request.
 from | query | string | optional | Inclusive lower bound on the asset creation timestamp (createdAt). Accepts a calendar date (YYYY-MM-DD, interpreted as the first instant of that UTC day) or a full ISO 8601 date-time. Applied across the whole result set, not just the returned page.
 to | query | string | optional | Inclusive upper bound on the asset creation timestamp (createdAt). Accepts a calendar date (YYYY-MM-DD, interpreted as the LAST instant of that UTC day, so the named day is included) or a full ISO 8601 date-time. Applied across the whole result set, not just the returned page.
 tamsFlowId | query | string | optional |
 tamsTimerange | query | string | optional |
+sort | query | string (title, createdAt, updatedAt, duration) | optional | Sort the asset hits server-side, across the whole matched set rather than within the page in hand, so a page continues where the previous one ended. title sorts on the canonical editorial title (the name field) case-insensitively; createdAt/updatedAt on the ISO timestamps; duration on the probe-extracted technicalMetadata.durationSeconds. An asset with no extracted duration sorts LAST in both directions — it is unknown, not zero. Ties break on the asset id, so paging is stable and no asset can appear on two pages. Omit the parameter to get the existing default order, which is unchanged. Collection hits are unaffected and keep their own ordering.
+order | query | string (asc, desc) | optional | Direction of sort. Defaults per field: desc for createdAt, updatedAt and duration (newest and longest first), asc for title (A-Z). Ignored when sort is omitted.
 page | query | integer | optional |
 pageSize | query | integer | optional |
   Response
@@ -2975,6 +3218,7 @@ Response 200 (application/json)
       "updatedAt": "string",
       "type": "asset",
       "description": "string",
+      "mediaId": "string",
       "parentId": "string",
       "objectKey": "string",
       "technicalMetadata": {
@@ -2988,8 +3232,7 @@ Response 200 (application/json)
         "extractedAt": "string",
         "frameRate": 0,
         "startTimecode": "string"
-      },
-      "technicalMetadataError": "string"
+      }
     }
   ],
   "collections": [
@@ -3693,6 +3936,104 @@ Response 200 (application/json)
 
 ---
 
+# DRM
+
+URL: https://videocore.pages.osaas.io/ref-drm.html
+
+DRM
+
+    Per-stack content-encryption configuration: the key server coordinates packaging and delivery use, and a dry-run that checks them without touching an asset. Credential values live in the environment and are never returned — only their presence is reported.
+
+  GET /api/v1/drm/config
+
+  Read this stack's non-secret DRM configuration. Credential presence is reported as `configured` / `missing`; a credential value is never returned.
+
+  Read this stack's non-secret DRM configuration. Credential presence is reported as credentials: "configured" | "missing"; a credential VALUE is never returned (ADR-008 §9).
+
+  Response
+Response 200 (application/json)
+{
+  "enabled": true,
+  "providerKind": "cpix",
+  "providerId": "string",
+  "credentials": "configured",
+  "label": "string",
+  "keyServerUrl": "string",
+  "spekeVersion": "1.0",
+  "authMode": "basic",
+  "scheme": "cenc",
+  "systems": [
+    "string"
+  ],
+  "licenceUrls": {},
+  "certificateUrls": {}
+}
+
+  PUT /api/v1/drm/config
+
+  Set this stack's non-secret DRM configuration. Fields are checked against an allow-list, so a credential-shaped field or a non-`https` key server URL is rejected.
+
+  Set this stack's non-secret DRM configuration. Fields are validated against an allow-list: any other field — in particular a credential-shaped one — and a non-https keyServerUrl are rejected with 400 invalid_field. Credentials are operator environment variables and are never accepted, stored or returned here (ADR-008 §5.2, D5).
+
+  Request
+Request body (application/json)
+{
+  "enabled": true,
+  "providerKind": "string",
+  "providerId": "string",
+  "label": "string",
+  "keyServerUrl": "string",
+  "spekeVersion": "string",
+  "authMode": "string",
+  "scheme": "string",
+  "systems": [
+    "string"
+  ],
+  "licenceUrls": {},
+  "certificateUrls": {},
+  "trackGroups": [
+    "string"
+  ]
+}
+
+  Response
+Response 200 (application/json)
+{
+  "enabled": true,
+  "providerKind": "cpix",
+  "providerId": "string",
+  "credentials": "configured",
+  "label": "string",
+  "keyServerUrl": "string",
+  "spekeVersion": "1.0",
+  "authMode": "basic",
+  "scheme": "cenc",
+  "systems": [
+    "string"
+  ],
+  "licenceUrls": {},
+  "certificateUrls": {}
+}
+
+  POST /api/v1/drm/config/test
+
+  Dry-run a key request against the stored DRM coordinates using a throwaway content id that belongs to no asset — reports whether the provider answered and which encryption system ids it supports, without returning key material.
+
+  Dry-run a key request against this stack's stored DRM coordinates, using a throwaway content id that belongs to no asset. Reports whether the provider answered, which common-encryption system ids it signalled, and how long it took. On failure error carries a machine-readable error code only; no key material, provider message or credential is ever returned (ADR-008 §9, §10).
+
+  Response
+Response 200 (application/json)
+{
+  "ok": true,
+  "systems": [
+    "string"
+  ],
+  "latencyMs": 0,
+  "error": "drm_unsupported"
+}
+
+---
+
 # Admin
 
 URL: https://videocore.pages.osaas.io/ref-admin.html
@@ -3764,7 +4105,8 @@ Request body (application/json)
       "videoStreams": [
         {
           "width": null,
-          "height": null
+          "height": null,
+          "codec": null
         }
       ],
       "overallBitrate": 0
@@ -3786,7 +4128,8 @@ Response 200 (application/json)
   Request
 Request body (application/json)
 {
-  "message": "string"
+  "message": "string",
+  "reason": "string"
 }
 
   Response
@@ -3839,7 +4182,7 @@ URL: https://videocore.pages.osaas.io/api-reference.html
 
 API reference
 
-Every endpoint, grouped by resource, generated straight from the committed openapi.json (123 endpoints across 18 groups). If you're looking for how to accomplish something rather than a single endpoint's exact shape, start with the guides instead — each one links back to the relevant endpoints here.
+Every endpoint, grouped by resource, generated straight from the committed openapi.json (130 endpoints across 19 groups). If you're looking for how to accomplish something rather than a single endpoint's exact shape, start with the guides instead — each one links back to the relevant endpoints here.
 
 Health2
 Liveness probes.
@@ -3849,7 +4192,7 @@ Optional services4
 Discover and provision add-on OSC services for a workspace.
 Profiles10
 Transcoding profiles served to the transcoder via the public, unauthenticated index.yml endpoint.
-Assets54
+Assets58
 Asset lifecycle, ingest, upload, transcode, package, thumbnails, tracks, tags, delivery.
 Jobs3
 Background job status for asynchronous asset operations.
@@ -3871,6 +4214,8 @@ Collections9
 Named groups for organising assets.
 Storage12
 Object storage bucket and watch-folder management.
+DRM3
+Per-stack content-encryption configuration: the key server coordinates packaging and delivery use, and a dry-run that checks them without touching an asset. Credential values live in the environment and are never returned — only their presence is reported.
 Admin3
 Watch-folder poller control.
 Internal callbacks3
@@ -3951,15 +4296,15 @@ curl -X POST https://<your-instance>/api/v1/storage/buckets/<bucket>/watch-folde
   -H "Content-Type: application/json" \
   -d '{"enabled": true}'
 
-Watch-folder ingest is not available on the hosted platform by default. Unlike the other four ingest paths above, it is not supported in the default provisioned (multi-stack) deployment, because there is no single shared source bucket to watch. It requires a deployment configured against one global, directly-reachable object-storage endpoint (see prerequisites below). If you are on the hosted platform and need it, it is pending provisioning work — use URL pull, direct upload, presigned, or multipart ingest in the meantime.
+Watch-folder ingest is off until you opt in. Unlike the other four ingest paths above, it does nothing until WATCH_FOLDER_ENABLED=true is set on the API process and the process is restarted. There is no per-request way to turn it on, so a deployment you do not control the environment of may not offer it at all — use URL pull, direct upload, presigned, or multipart ingest there.
 
 Prerequisites
 
-Watch-folder ingest is only wired up when the deployment is pointed at a single, directly-reachable object-storage endpoint. Two things must both be configured on the API process:
+One thing is always required, and there are two ways the watcher gets a bucket to watch:
 
-  - A global object-storage endpoint via the MINIO_URL environment variable (with MINIO_ACCESS_KEY / MINIO_SECRET_KEY). Without this the watch-folder service is never started — the API falls back to the per-request upload and URL-pull routes only.
+  - Required: the opt-in flag WATCH_FOLDER_ENABLED=true. The service is disabled by default, whatever the storage configuration, and the flag is read at boot — set it and restart.
 
-  - The opt-in flag WATCH_FOLDER_ENABLED=true. The service is disabled by default even when object storage is configured.
+  - Then one of two storage paths. Either a global object-storage endpoint via the MINIO_URL environment variable (with MINIO_ACCESS_KEY / MINIO_SECRET_KEY), which gives one watcher on one deployment-wide source bucket; or, with no such variable, the provisioned-stack path, where one watcher is wired per provisioned stack from that stack's own storage connection and source bucket (so a stack provisioned after boot is picked up with no restart). You do not have to configure the second path: it follows from provisioning.
 
 Optionally, tune the polling fallback cadence with WATCH_FOLDER_POLL_INTERVAL_SECONDS (default 30); it is used when the storage backend does not expose bucket-change notifications.
 
@@ -3970,7 +4315,7 @@ Confirm the watch-folder is configured and running before you rely on it:
 Request
 curl https://<your-instance>/api/v1/admin/watch-folder/status
 
-A response of {"enabled": true, "running": true, ...} means the service is configured and watching. "enabled": false means the prerequisites above are not met on this deployment (no global object-storage endpoint, or WATCH_FOLDER_ENABLED is not set) and watch-folder ingest is unavailable there. See the Admin reference for the poller's start/stop controls and the Storage reference for per-bucket listing and toggling.
+A response of {"enabled": true, "running": true, ...} means the service is configured and watching. "enabled": false means no watcher is wired on this deployment — either WATCH_FOLDER_ENABLED is not set, or it is set but neither storage path above has produced a bucket (no global endpoint and no provisioned stack). This status endpoint is the authoritative check: GET /health also reports ingest.watchFolder, but its missing-storage-endpoint reason only tells you there is no global endpoint and does not account for the provisioned-stack path, so treat that reason as "check the status endpoint", not "unavailable". See the Admin reference for the poller's start/stop controls and the Storage reference for per-bucket listing and toggling.
 
 Every path above ends at the same place: an Asset with status moving from uploading to processing to ready (or failed). Watch that field, or an asset.ready / asset.failed webhook, rather than polling the job directly once the source file has landed.
 
@@ -4070,9 +4415,9 @@ One endpoint covers both free text and exact filters, ANDed together and paginat
 Request
 curl "https://<your-instance>/api/v1/search?q=keynote&tags=stage-a&page=1&pageSize=20"
 
-Exact-filter fields: tags, mimeType, metadata.<key>, tamsFlowId, tamsTimerange. Free text (q) matches over name and description. mimeType matches the container format extracted from the media and accepts either a container token (mp4) or a common media MIME type (video/mp4), which is resolved onto the container family it names. Full shape in the Search reference.
+Exact-filter fields: tags, mimeType, metadata.<key>, tamsFlowId, tamsTimerange. Free text (q) matches over name and description, ignoring case and accents — cafe finds Café — except that å, ä and ö are treated as letters of their own, so a never finds å/ä and o never finds ö. mimeType matches the container format extracted from the media and accepts either a container token (mp4) or a common media MIME type (video/mp4), which is resolved onto the container family it names. Full shape in the Search reference.
 
-GET /api/v1/assets/search is a deprecated, free-text-only alias kept for backward compatibility — new integrations should use /api/v1/search above.
+GET /api/v1/assets/search is a deprecated, free-text-only alias kept for backward compatibility — new integrations should use /api/v1/search above. The alias also matches accents literally (cafe will not find Café there), which is another reason to migrate.
 
 5. Audio and subtitle tracks
 
@@ -4264,7 +4609,7 @@ Runtime config is saved and reloaded at boot. The values are written to the para
 
 The warm floor is the exception: set ENCORE_MIN_INSTANCES to 1 or more (and restart) for production and latency-sensitive workloads, so the first job of a burst never pays the cold start. A minInstances sent to the config endpoint is validated, persisted and echoed back, but the already-running scaler keeps enforcing the floor it read at boot; the persisted floor is applied at the next boot, ahead of the variable, so changing the enforced floor through the API takes one restart. See GET /api/v1/scaler/status for the pool's live state and the Auto-scaler reference for every field.
 
-A pool can be held below the queue on purpose. When an instance-create times out at the gateway (504), the platform is usually still building the instance — so the spawn keeps watching the name it already asked for and adopts that instance if it appears (ENCORE_SPAWN_ADOPT_PROBE_TIMEOUT_MS, default 90s), and scale-up for that workspace is then held off for about two minutes (ENCORE_SPAWN_GATEWAY_BACKOFF_MS, default 120000; set 0 to disable) instead of starting a second create against a platform that just reported it was slow. Only a gateway timeout causes the hold-off. GET /api/v1/scaler/status reports spawnFailure.httpCode, so a 504 there identifies the pause as this back-off rather than a pool that has stopped growing for an unknown reason.
+Two things can hold a pool below the queue on purpose. The hold-off after a failed spawn. When an instance-create times out at the gateway (504), the platform is usually still building the instance — so the spawn keeps watching the name it already asked for and adopts that instance once OSC confirms it exists (ENCORE_SPAWN_ADOPT_PROBE_TIMEOUT_MS, default 90s, is the ceiling on that watch: an instance merely being reported is not enough to take over, a confirmed absence ends the watch early, and a watch that ends with nothing confirmed either way fails the spawn and leaves any instance under that name to the orphan reaper), and scale-up for that workspace is then held off, starting at two minutes (ENCORE_SPAWN_GATEWAY_BACKOFF_MS, default 120000; set 0 to disable), instead of starting a second create against a platform that just reported it was slow. Each consecutive failure doubles that wait, up to ENCORE_SPAWN_BACKOFF_MAX_MS (default 30 minutes), and the first successful spawn resets it to the base. A gateway timeout causes the hold-off, and so does a transport failure with no status at all (fetch failed); other failures do not. The spawn cap. At most ENCORE_MAX_CONCURRENT_SPAWNS spawns (default 1) are creating instances at any moment across all workspaces this deployment serves, because each spawn puts two ingresses through the cluster's admission webhook; a workspace that arrives second retries on its next tick. GET /api/v1/scaler/status reports spawnFailure.httpCode and spawnFailure.consecutiveFailures, so a 504 with a climbing count identifies the pause as this back-off rather than a pool that has stopped growing for an unknown reason; the scaler log names whichever gate held the spawn (spawn cap reached, spawn hold-off active, adoption pending).
 
 Optional services
 
@@ -4598,7 +4943,7 @@ curl -X POST https://<your-instance>/api/v1/provision \
 
     curl https://<your-instance>/api/v1/provision/operations/<operationId>
 
-    By default the stack provisions its own object storage and buckets — no storage configuration required. To point at an existing S3-compatible bucket instead, pass the optional sourceStorage / packagedStorage blocks — see provision in the reference.
+    By default the stack provisions its own object storage and buckets — no storage configuration required. To have the stack use buckets you name instead, pass the optional sourceStorage / packagedStorage blocks and start the API with HONOUR_CUSTOM_BUCKETS enabled; the buckets are then created on the stack's own object-storage endpoint and every job is bound to them. With the flag off (the default) those blocks only persist bucket/region/publicBaseUrl as non-secret coordinates used when delivery URLs are emitted, plus — for sourceStorage only — register that role's credentials as per-service secrets; a packagedStorage block's credentials are validated and then discarded by this route. Jobs keep using the stack's own buckets. Only the bucket name can ever be redirected: a supplied endpointUrl is rejected with a 400. See provision in the reference. To ingest from a bucket on an external S3 API host, register it with storage backends (which does take endpointUrl) and pass sourceBackend on ingest-url.
 
   -
     Bootstrap transcoding profiles
@@ -4620,12 +4965,26 @@ On Open Source Cloud only the settings exposed by the service's deploy form are 
     MINIO_ROOT_PASSWORD | Yes | Yes | Deployment-level object-store credential material. Each provisioned stack gets its own object-store access key id and secret derived from this value, so a credential issued for one stack cannot read or write another stack's buckets. Use a high-entropy value (at least 32 characters, which is what reliably reaches the ~112-bit floor the API enforces — generated, not chosen, e.g. openssl rand -base64 32): the per-stack isolation holds only while this value is expensive to guess, and below that strength newly provisioned stacks keep the deployment-wide credential instead (logged as an error at startup and per affected stack; set ALLOW_SHARED_OBJECT_STORE_CREDENTIAL=true to acknowledge that deliberately and downgrade the startup line to a warning). A stack provisioned by an older build also keeps its original deployment-wide credential until it is migrated. Treat it as a root secret; rotating it invalidates the derived credentials of already-provisioned stacks.
     COUCHDB_ADMIN_PASSWORD | Yes | Yes | Admin password used when provisioning the metadata store.
     PORT | No | No | HTTP port (default 3000). Fixed by the platform on OSC; self-hosted only.
+    DRM_ENABLED | No | No | Off by default. Set to exactly true to enable DRM protection of packaged output. Unset — or any other value — and no protection state is written to or read from an asset, so the unencrypted path is unchanged. Switching the flag back off hides the feature without discarding protection state already persisted, so it is reversible. A DRM system is identified by its registered common-encryption system id (a UUID), never by a product name.
+    DRM_KEY_PROVIDER_USERNAME | No | No | Username the API authenticates with when it requests content keys from the configured key server, for a workspace whose DRM authMode is basic. Required — together with DRM_KEY_PROVIDER_PASSWORD — only in that mode: with either one missing the key step fails with drm_not_configured rather than calling the key server unauthenticated. The pair is sent as an HTTP Basic Authorization header over TLS (the key server URL must be https:). Read from the environment on every key request, so a rotated credential is picked up without a restart. Like every credential here it stays an environment variable: it is never written to the parameter store, an API response or a log line. Self-hosted only — not configurable on Open Source Cloud (the deploy form exposes no field for it).
+    DRM_KEY_PROVIDER_PASSWORD | No | No | Password that goes with DRM_KEY_PROVIDER_USERNAME, for DRM authMode: basic. Same handling: required only in that mode, sent only over TLS, re-read per key request, never persisted, returned or logged. Self-hosted only — not configurable on Open Source Cloud.
+    DRM_KEY_PROVIDER_TOKEN | No | No | Bearer token the API presents to the key server for a workspace whose DRM authMode is bearer. Required only in that mode (absent, the key step fails with drm_not_configured instead of calling the key server unauthenticated). Sent as Authorization: Bearer <token> over TLS, re-read per key request, never persisted, returned or logged. Self-hosted only — not configurable on Open Source Cloud.
+    DRM_KEY_PROVIDER_CLIENT_CERT | No | No | TLS client certificate for a workspace whose DRM authMode is mtls, where the certificate itself is the credential and no Authorization header is sent. Accepts either the PEM text inline (a value containing a -----BEGIN armour line is used as-is) or a path to a PEM file, which is read at key-request time; an unreadable path fails with drm_not_configured naming only the variable, never its content. Required — together with DRM_KEY_PROVIDER_CLIENT_KEY — only in that mode. Never persisted, returned or logged. Self-hosted only — not configurable on Open Source Cloud.
+    DRM_KEY_PROVIDER_CLIENT_KEY | No | No | Private key matching DRM_KEY_PROVIDER_CLIENT_CERT, for DRM authMode: mtls. Same two accepted forms (inline PEM or a path to a PEM file) and the same handling: required only in that mode, read per key request, never persisted, returned or logged. Self-hosted only — not configurable on Open Source Cloud.
     ENCORE_MAX_INSTANCES | No | Yes | Max transcoder instances the auto-scaler may run per workspace (default 3). Can be changed at runtime with PATCH /api/v1/scaler/config; that change is persisted and reloaded at boot, so this value applies to a deployment never configured through the API. See Operating a workspace.
     ENCORE_MIN_INSTANCES | No | Yes | Warm floor of transcoder instances kept running even when idle (default 0 — scale to zero). A minInstances sent to the runtime config endpoint is not applied to the already-running scaler, but it is persisted and reloaded at boot with precedence over this variable — so changing the enforced floor through the API takes one restart, and this variable is the floor for a deployment never configured through the API. See Operating a workspace.
     ENCORE_IDLE_TIMEOUT_MS | No | Yes | Idle time before a transcoder instance is torn down (default 300000). Can be changed at runtime with PATCH /api/v1/scaler/config; like ENCORE_MAX_INSTANCES that change is persisted and reloaded at boot, so after a restart the persisted value wins and this variable is the value for a deployment never configured through the API.
-    ENCORE_SPAWN_ADOPT_PROBE_TIMEOUT_MS | No | No | How long a scale-up keeps asking for the transcoder instance name it already requested, after every create attempt ended in a gateway timeout (504/408), in milliseconds (default 90000). A create that times out at the gateway usually completes behind it, so the spawn watches that same name for this long and adopts the instance if it appears, rather than requesting a new name on the next tick. An absent, unparseable or negative value falls back to the default; 0 does not disable the probe — only values above zero are honoured, so 0 leaves the default in force. Self-hosted only — not configurable on Open Source Cloud (the deploy form exposes no field for it). See Operating a workspace.
-    ENCORE_SPAWN_GATEWAY_BACKOFF_MS | No | No | How long the next scale-up for a workspace is held off after a spawn that ended in a gateway timeout, in milliseconds (default 120000, i.e. 2 minutes). Only a gateway timeout triggers it; any other spawn failure never delays the retry. An absent, unparseable or negative value falls back to the default; 0 disables the hold-off, so scale-up may retry on the next tick. Self-hosted only — not configurable on Open Source Cloud (the deploy form exposes no field for it). See Operating a workspace.
+    ENCORE_SPAWN_ADOPT_PROBE_TIMEOUT_MS | No | No | How long a scale-up keeps asking for the transcoder instance name it already requested, after every create attempt ended in a gateway timeout (504/408), in milliseconds (default 90000). It is a ceiling, not a fixed wait. A create that times out at the gateway usually completes behind it, so the spawn watches that same name rather than requesting a new one on the next tick — but it only adopts an instance whose existence OSC confirms; an instance merely being reported is not enough to take over. The watch ends one of three ways: a confirmed instance is adopted; an instance the platform enumerates as not there is a proven absence and ends the watch early, before this budget is spent; and a budget that runs out with nothing confirmed either way fails the spawn, leaving any instance seen under that name to the orphan reaper rather than writing it off as absent. An absent, unparseable or negative value falls back to the default; 0 does not disable the probe — only values above zero are honoured, so 0 leaves the default in force. Self-hosted only — not configurable on Open Source Cloud (the deploy form exposes no field for it). See Operating a workspace.
+    ENCORE_SPAWN_GATEWAY_BACKOFF_MS | No | No | How long the next scale-up for a workspace is held off after a failed spawn, in milliseconds (default 120000, i.e. 2 minutes) — this is the first such failure's wait; each consecutive failure doubles it, up to ENCORE_SPAWN_BACKOFF_MAX_MS, and the first successful spawn resets it. A gateway timeout (504/408) triggers it, and so does a transport failure that carries no status at all (fetch failed — nobody answered); any other spawn failure never delays the retry. An absent, unparseable or negative value falls back to the default; 0 disables the hold-off, so scale-up may retry on the next tick. Self-hosted only — not configurable on Open Source Cloud (the deploy form exposes no field for it). See Operating a workspace.
+    ENCORE_SPAWN_BACKOFF_MAX_MS | No | No | Ceiling on that hold-off once repeated failures have lengthened it, in milliseconds (default 1800000, i.e. 30 minutes). The wait starts at ENCORE_SPAWN_GATEWAY_BACKOFF_MS and doubles with each consecutive failed spawn, so a platform that keeps refusing the create is asked less and less often; without a ceiling the doubling would park scale-up for hours after a bad afternoon. The first successful spawn clears the record and the next hold-off starts over at the base value. An absent, unparseable or non-positive value falls back to the default, and a value below the base hold-off is ignored in favour of the base — it can never shorten the first wait. Self-hosted only — not configurable on Open Source Cloud (the deploy form exposes no field for it). See Operating a workspace.
+    ENCORE_MAX_CONCURRENT_SPAWNS | No | No | How many transcoder spawns this API instance may be creating instances for at once, across every workspace it serves (default 1). Each spawn creates two service instances, so two ingresses, and each ingress goes through the cluster's admission webhook (observed at 15-19s each when the platform is busy); the per-workspace scale-up gates cannot see each other, so two workspaces with queued work would otherwise start their creates in the same instant. A workspace that cannot get a slot is not queued: it logs which gate held it and retries on its next tick, and the rest of that tick (scale-down, the orphan sweep, dispatch) runs as usual. The slot is released once the creates are done, before the spawn waits for readiness, so a second workspace waits for creates rather than for node provisioning. Raise it only on a cluster you have verified can take the parallel creates. An absent or unparseable value, or anything below 1, falls back to the default — there is no "unlimited" setting. Self-hosted only — not configurable on Open Source Cloud (the deploy form exposes no field for it). See Operating a workspace.
+    ENCORE_TRANSCODE_STALL_TIMEOUT_MS | No | No | How long a transcode job may report the same progress percent before it is declared stalled, in milliseconds (default 3600000, i.e. 60 minutes). This changes what happens to a silently hung transcode. A source connection dropped mid-encode can freeze the encoder with no error at all — progress stops advancing, the transcoder keeps reporting the job in progress, and the job used to stay running forever with nothing in the packaged bucket and no retry. It is now failed and bounded-retried like the fast-erroring version of the same drop: re-dispatched with backoff, and settled terminal only once the retry bound is exhausted. Two guards keep a legitimately slow encode out of that path — a job reporting progress 0 is never counted as stalled (that is also what the pre-encode analyze step looks like, and it can run a long time on a large source), and the default is derived from the reporting granularity: progress is an integer percent, so a healthy job holds one value for at most its total runtime ÷ 100, and a 60-minute bound only misfires on an encode longer than ~100 hours. An absent, unparseable or non-positive value falls back to the default rather than shortening to zero. Self-hosted only — not configurable on Open Source Cloud (the deploy form exposes no field for it). See Operating a workspace.
     PUBLIC_BASE_URL | No | No | Publicly-reachable base URL of this instance, used to build the profile index URL handed to each transcoder. Self-hosted only — not configurable on Open Source Cloud (the OSC deploy form exposes no field for it, and OSC injects no self-URL). Left unset on OSC, transcoders fall back to the remote default profiles index.
+    SCENE_POLL_BUDGET_SECONDS | No | No | How long one scene-detection job may be polled before it is given up on, in seconds (default 1500, i.e. 25 minutes). An absent, unparseable or non-positive value falls back to the default. The value is then clamped to 5/6 of SCENE_URL_TTL_SECONDS, the lifetime of the presigned source URL the detector decodes as its input: a budget outliving that URL would not wait longer, it would fail mid-decode with a 403. So raising this alone does nothing above that ceiling — raise both together. A clamp is not a startup error; it is warn-logged once per detection run, and detection is dispatched detached from the request that triggered it, so that log line is the only notice. Self-hosted only — not configurable on Open Source Cloud (the deploy form exposes no field for it).
+    SCENE_URL_TTL_SECONDS | No | No | Lifetime of the presigned source URL handed to the scene detector, in seconds (default 1800, i.e. 30 minutes). An absent, unparseable or non-positive value falls back to the default. It is also the ceiling SCENE_POLL_BUDGET_SECONDS is clamped against — 5/6 of this value, which is exactly the 1500 budget default against the 1800 TTL default — so in practice the two are halves of one setting: a longer detection budget needs this raised first. Self-hosted only — not configurable on Open Source Cloud (the deploy form exposes no field for it).
+    WAVEFORM_ENABLED | No | No | Opt in to the waveform step: on every successful probe, one audio decode pass per probed audio stream produces a peak-per-frame series, stored as one JSON payload per (stream, zoom tier) — f1 (one bucket per video frame), f4, f16, f64, f256 — under waveform/<assetId>/stream-<index>/f<tier>.json in the core-managed bucket, with a per-stream index at waveform/<assetId>/index.json recording the probed tuple (ffprobe index, codec, channels, sample rate, channel layout), the frame rational, generatedAt and the tiers that exist. Default off: only the exact string true enables it, so a typo (TRUE, 1, yes) fails safe and no decode job is ever created — the same rule as THUMBNAIL_MULTI_SIZE. Opt in deliberately: each stream costs one extra eyevinn-ffmpeg-s3 job per asset and a whole-file audio decode, because the service exposes no readable audio-statistics capability. A stream whose job fails is simply absent from the index, and an asset with no audio stream produces nothing and is not an error. Re-probing refreshes the stored tuple and deletes the payloads of streams the new probe no longer reports. Self-hosted only — not configurable on Open Source Cloud (the deploy form exposes no field for it).
+    WAVEFORM_POLL_BUDGET_SECONDS | No | No | How long one waveform decode job may be polled before it is given up on, in seconds (default 1500, i.e. 25 minutes). An absent, unparseable or non-positive value falls back to the default. The value is then clamped to 5/6 of WAVEFORM_URL_TTL_SECONDS, the lifetime of the presigned source URL the job decodes as its input: a budget outliving that URL would not wait longer, it would fail mid-decode with a 403. So raising this alone does nothing above that ceiling — raise both together. A clamp is not a startup error; it is warn-logged once per decode, and the step is dispatched detached from the request that triggered it, so that log line is the only notice. No effect while WAVEFORM_ENABLED is off. Self-hosted only — not configurable on Open Source Cloud (the deploy form exposes no field for it).
+    WAVEFORM_URL_TTL_SECONDS | No | No | Lifetime of the presigned source URL handed to the waveform decode job, in seconds (default 1800, i.e. 30 minutes). An absent, unparseable or non-positive value falls back to the default. It is also the ceiling WAVEFORM_POLL_BUDGET_SECONDS is clamped against — 5/6 of this value, which is exactly the 1500 budget default against the 1800 TTL default — so the two are halves of one setting: a longer decode budget needs this raised first. No effect while WAVEFORM_ENABLED is off. Self-hosted only — not configurable on Open Source Cloud (the deploy form exposes no field for it).
 
 ---
 
@@ -4699,7 +5058,7 @@ Example prompts for driving open-videocore from an AI agent — send a large fil
 
 Reference
 
-Looking for one endpoint's exact parameters or response shape? The API reference covers all 123 endpoints, generated from the committed openapi.json.
+Looking for one endpoint's exact parameters or response shape? The API reference covers all 130 endpoints, generated from the committed openapi.json.
 
   Introduction
 What open-videocore is and how it's put together.

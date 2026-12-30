@@ -76,7 +76,25 @@ import { logObjectStoreClient } from './object-store-stack-identity.js';
 // the OPTIONAL step skips gracefully — identical to the previous env-var path.
 export type OptionalStepBuilders = {
   subtitleGenerator?: (instanceName: string) => SubtitleGenerator;
-  sceneDetector?: (instanceName: string) => SceneDetector;
+  // Scene detection additionally needs the stack's OWN object-store coordinates
+  // (issue #1192 / ADR-027 D1): the detector runs an ephemeral eyevinn-ffmpeg-s3
+  // job whose cut list is written back into this stack's bucket with the native
+  // S3 writer and then read with the stack's own credentials, exactly like the
+  // clip and re-wrap runners. Those values are per-stack and only known here, so
+  // they are passed to the builder rather than captured from boot-time env.
+  sceneDetector?: (instanceName: string, s3: SceneDetectObjectStore) => SceneDetector;
+};
+
+// Per-stack object-store context handed to the scene-detector builder.
+export type SceneDetectObjectStore = {
+  endpoint: string;
+  accessKey: string;
+  secretKey: string;
+  bucket: string;
+  // Read the finished cut-list object back; resolves undefined when absent.
+  readObject: (objectKey: string) => Promise<string | undefined>;
+  // Best-effort delete of the cut-list object once it has been read.
+  removeObject: (objectKey: string) => Promise<void>;
 };
 
 const CACHE_TTL_MS = 5 * 60 * 1000; // 5 min
@@ -308,7 +326,10 @@ function buildConnectionsFromStack(
   const search = new CouchSearchRepository(wc, collections);
   const webhooks = new CouchWebhookRepository(wc);
   const profiles = new CouchProfileRepository(wc);
-  const pipelines = new CouchPipelineRepository(wc);
+  // `log` so a listing served by the degraded (no sort index) scan reports
+  // itself instead of silently costing a scan per request (#1350), the same
+  // seam the comment store and the durable log store already take.
+  const pipelines = new CouchPipelineRepository(wc, log);
   // Asset comments over the same per-stack CouchDB connection (issue #1046), so
   // a stack provisioned through POST /api/v1/provision gets the DURABLE comment
   // store without any COUCHDB_URL env var being set.
@@ -340,9 +361,34 @@ function buildConnectionsFromStack(
     config.autoSubtitlesInstanceName && optionalSteps.subtitleGenerator
       ? optionalSteps.subtitleGenerator(config.autoSubtitlesInstanceName)
       : undefined;
+  // Scene detection (issue #1192 / ADR-027): the detector reads its cut list
+  // back out of this stack's source bucket with the stack's own credentials —
+  // the same pair the job body carries for the native S3 writer — so the
+  // object-store context is assembled here, where both are resolved.
   const sceneDetector =
     config.sceneDetectInstanceName && optionalSteps.sceneDetector
-      ? optionalSteps.sceneDetector(config.sceneDetectInstanceName)
+      ? optionalSteps.sceneDetector(config.sceneDetectInstanceName, {
+          endpoint: config.minioEndpoint,
+          accessKey: objectStoreCredential.accessKeyId,
+          secretKey: objectStoreCredential.secretAccessKey,
+          bucket: config.sourceBucket,
+          readObject: async (objectKey: string): Promise<string | undefined> => {
+            const storage = storageFor();
+            // An absent object is a FAILURE for the caller, not an empty result
+            // (ADR-027 D3) — it reports it as such; stat first so "missing" is
+            // distinguishable from "unreadable".
+            if (!(await storage.statObject(objectKey))) return undefined;
+            const stream = await storage.getObject(objectKey);
+            const chunks: Buffer[] = [];
+            for await (const chunk of stream) {
+              chunks.push(Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk as string));
+            }
+            return Buffer.concat(chunks).toString('utf8');
+          },
+          removeObject: async (objectKey: string): Promise<void> => {
+            await storageFor().removeObject(objectKey);
+          }
+        })
       : undefined;
 
   return {
@@ -469,7 +515,7 @@ function buildEnvConnections(
     search = new CouchSearchRepository(wc, collections);
     webhooks = new CouchWebhookRepository(wc);
     profiles = new CouchProfileRepository(wc);
-    pipelines = new CouchPipelineRepository(wc);
+    pipelines = new CouchPipelineRepository(wc, log);
     comments = new CouchCommentRepository(wc, log);
     audit = new CouchAuditRepository(wc);
     // `log` so a failed overflow eviction or an over-cap read window is reported

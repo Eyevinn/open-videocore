@@ -149,8 +149,14 @@ async function finalizedSourceSizeBytes(
     const stat = await storage.statObject(objectKey);
     return stat && stat.size > 0 ? stat.size : 0;
   } catch (err) {
+    // Allow-listed fields only, not the raw storage error (issue #1343): this
+    // runs on the multipart-complete path, where a credential/signature
+    // rejection by the store would otherwise put the string-to-sign and the
+    // presented signature into the log via pino's error serializer. Reuses the
+    // same classification the handlers' failures get, so the stat failure is
+    // described by the same storage error code and request id.
     log.warn(
-      { err, objectKey },
+      { ...classifyUploadFailure(err, 'statObject').toLogFields(), objectKey },
       'could not stat the finalized source object to record its length (issue #1059) — clearing any recorded length so the pre-transcode check enforces presence only'
     );
     return 0;
@@ -259,13 +265,15 @@ export const assetUploadRouter: FastifyPluginAsync<AssetUploadRouterOptions> = a
     // always gets a `cause` instead of a bare 500. The underlying error stays
     // server-side (log only) — it can carry endpoint detail we do not echo.
     if (isUploadFailureError(err)) {
+      // Allow-listed fields only (issue #1343): the storage error code, the
+      // storage's request id and this request's id, so an operator can correlate
+      // the failure with the store's access log. The error object itself is NOT
+      // logged — pino's error serializer would copy the storage error's own
+      // properties and cause-chain messages onto the record, and a
+      // SignatureDoesNotMatch body carries the string-to-sign, the presented
+      // signature and the access key id. See `UploadFailureError.toLogFields()`.
       request.log.warn(
-        {
-          err,
-          uploadFailureCause: err.failureCause,
-          uploadFailureOperation: err.operation,
-          uploadFailureCode: err.detailCode
-        },
+        { ...err.toLogFields(), requestId: request.id },
         'upload failed'
       );
       return reply.code(err.statusCode).send(err.toResponseBody());
@@ -579,6 +587,29 @@ export const assetUploadRouter: FastifyPluginAsync<AssetUploadRouterOptions> = a
       // the pre-transcode size comparison forever (see
       // finalizedSourceSizeBytes above).
       const sourceSizeBytes = await finalizedSourceSizeBytes(storage, objectKey, request.log);
+      // Immutable creator (issue #1370, completing #1369). CHOSEN BEHAVIOUR:
+      // completing a multipart upload records NOTHING about who completed it —
+      // `createdBy` keeps the principal that CREATED the asset, which on this flow
+      // is the principal that initiated the upload.
+      //
+      // Why that is the right answer rather than a missing one: this route is not
+      // an asset-creating path. The asset must already exist (it is loaded above,
+      // or 404), it was created by `POST /api/v1/assets` — which records the
+      // acting principal via `createdByFrom` -> `getActingPrincipal`
+      // (src/routes/assets.ts, src/auth/principal.ts) — and `/:id/multipart/
+      // initiate` + the part URLs are issued against that same asset. So the
+      // initiator and the completer CAN be told apart, and the initiator is the
+      // one already on record; writing the completer here would overwrite the
+      // creator with the last writer and would be a second mechanism for a field
+      // the contract defines as captured once at creation time.
+      //
+      // That is enforced, not merely observed: `UpdateAssetInput`
+      // (src/data/asset-repo.ts) has NO `createdBy` member, so this patch has
+      // nowhere to write one, and both repository tiers re-assert the stored value
+      // on every patch (`next.createdBy = existing.createdBy` —
+      // src/data/asset-repo.ts, src/data/couch-asset-repo.ts). The patch below is
+      // therefore creator-preserving by construction even when a different
+      // principal finishes someone else's upload.
       await repo.update(asset.id, { objectKey, sourceSizeBytes });
       return reply.code(200).send({ id: asset.id, status: asset.status });
     }

@@ -33,14 +33,26 @@ import {
   defaultStorageTiering,
   isUlid,
   normalizeTags,
+  // Per-tag provenance on the read contract (issue #1362). The ONE read helper
+  // for it lives beside the storage shape it reads; the route never re-derives
+  // the "unknown tag" fallback itself.
+  tagProvenanceFor,
   SUBTITLE_FORMATS,
   type Asset,
   type AssetAudioTrack,
   type AssetRepository,
+  type CreatedBy,
   type PackagedOutput,
   type SubtitleTrack,
   type VideoTrack
 } from '../data/asset-repo.js';
+// Media ID normalisation (ADR-028 §3.4, issue #1368). ONE definition of the
+// accepted inbound grammar — case-insensitive, hyphen-optional, Crockford
+// homoglyphs folded on the code half — shared by the `/by-media-id/:mediaId`
+// resolver route here and the exact-match search term in
+// src/data/search-repo.ts, so the two surfaces cannot drift on what counts as a
+// Media ID.
+import { normaliseMediaId } from '../data/media-id.js';
 // Per-asset retention window on the read contract (issue #1034). The projection
 // lives in ONE module shared with nothing else to re-derive: it reuses
 // archivedAtOf() (the purge sweep's own eligibility source) and the live
@@ -91,6 +103,16 @@ import { WorkspaceAccessError } from '../data/guard.js';
 import { externalIdUniquenessEnforced } from '../data/external-id-uniqueness.js';
 import { resourceAuthorizationPreHandler } from '../auth/authorize.js';
 import { authGate } from '../auth/middleware.js';
+// Acting principal (issue #1361) + its display name (issue #1369): the ONE
+// helper that answers "who is acting on this request", honouring a trusted
+// service caller's forwarded end-user identity and ignoring a direct end-user
+// caller's (the header is stripped at the trust boundary).
+import {
+  getActingPrincipal,
+  USER_ID_HEADER,
+  USER_NAME_HEADER,
+  type ActingPrincipalRequest
+} from '../auth/principal.js';
 import { DEPLOYMENT_CONTEXT } from '../auth/workspace.js';
 import { InMemoryJobRepository, type JobRepository } from '../data/job-repo.js';
 import { emitAudit, originActor, type AuditEmitter } from '../data/audit-emit.js';
@@ -167,6 +189,24 @@ import {
   type SceneDetector
 } from '../pipeline/scene-detector.js';
 import {
+  generateWaveforms,
+  readObjectBytes,
+  WAVEFORM_MAX_INDEX_BYTES,
+  type GenerateWaveformsDeps
+} from '../pipeline/waveform.js';
+// Waveform READ contract (issue #1388). The stored index is the ONLY source for
+// the tuple, the rational and the payload object keys — the routes below never
+// rebuild a key themselves, they follow `tiers[].objectKey` exactly as
+// waveform.ts documents a reader should.
+import {
+  WAVEFORM_TIERS,
+  WaveformKeyError,
+  waveformIndexObjectKey,
+  type WaveformIndex,
+  type WaveformStepRunner,
+  type WaveformTier
+} from '../pipeline/osc-waveform.js';
+import {
   BUILT_IN_PIPELINES,
   PIPELINE_NAMES,
   type PipelineStepName
@@ -198,6 +238,7 @@ import { parseDestination } from '../pipeline/output-relocation.js';
 import {
   deliverAssetObject,
   destinationEndpointRefusal,
+  jobDestinationEndpointRefusal,
   type DeliveryFailureReason,
   type DeliveryObjectClient
 } from '../pipeline/asset-delivery.js';
@@ -226,6 +267,34 @@ import {
   proxyManifestUrlsFor,
   resolvePackagedOutput,
   type PackagedObjectLister
+} from '../pipeline/packaging.js';
+// DRM exposure on the delivery and asset surfaces (ADR-008 §9/§10, issue
+// #1266). Every DRM symbol below is IMPORTED from the module that owns it —
+// the shared vocabulary (src/types/drm.ts), the flag gate (src/drm/drm-config.ts)
+// and the packaging runner's capability answer (src/pipeline/packaging.ts) — so
+// this router restates no enum, no status code and no refusal message.
+import {
+  DRM_ERROR_CODES,
+  DRM_STATUSES,
+  DRM_SYSTEM_ID_PATTERN,
+  PROTECTION_SCHEMES,
+  TRACK_TYPE_GROUPS,
+  drmEnabled
+} from '../types/drm.js';
+import type { AssetDrm } from '../data/asset-repo.js';
+import {
+  DRM_NOT_CONFIGURED_STATUS,
+  drmGateClosed
+} from '../drm/drm-config.js';
+import {
+  DRM_DIRECT_ENQUEUE_UNSUPPORTED_REFUSAL,
+  DRM_SCHEME_UNSUPPORTED_REFUSAL,
+  DRM_SYSTEMS_UNSUPPORTED_REFUSAL,
+  DRM_UNSUPPORTED_REFUSAL,
+  NO_ENCRYPTION_CAPABILITY,
+  probeEncryptionCapability,
+  type EncryptingPackagingRunner,
+  type PackagingCapabilities
 } from '../pipeline/packaging.js';
 import {
   isManifestPath,
@@ -479,6 +548,281 @@ const metadataSchema = z.record(z.unknown());
 const tagSchema = z.string().min(1).max(128);
 const tagsSchema = z.array(tagSchema).max(128);
 
+// Acting principal recorded as a tag's `addedBy` (issue #1360, identity source
+// widened in #1362).
+//
+// CONTRACT: `getActingPrincipal(request): ActingPrincipal` with
+// `{ id: string | null; source: ActingPrincipalSource; name: string | null }`
+// (src/auth/principal.ts) — the SAME single helper `createdByFrom` below uses,
+// so "who acted on this request" has exactly one answer per request:
+//   - a TRUSTED service caller's forwarded `X-User-Id` is honoured (source
+//     'user-id-header'), so the end user the caller acts for is the actor;
+//   - a DIRECT end-user caller's header was deleted at the trust boundary
+//     (registerPrincipal's onRequest hook), so its OWN authenticated principal
+//     is recorded ('operator') and the header cannot be spoofed;
+//   - an INVALID header value falls back to the authenticated principal rather
+//     than failing the write — provenance is a side record, never a 4xx.
+//
+// Returns null only when no principal is resolvable on the path at all (e.g. an
+// internal write, or an app assembled without the principal hook), which stores
+// `addedBy: null` — the same "unknown actor" value a pre-#1360 tag reads as.
+// `ActingPrincipal.name` is deliberately NOT recorded here: `addedBy` is a
+// single actor STRING (`TagProvenance.addedBy`, src/data/asset-repo.ts), and a
+// display label is not an identity.
+function tagActorFrom(request: ActingPrincipalRequest): string | null {
+  return getActingPrincipal(request).id;
+}
+
+// Per-tag provenance on the READ contract (issue #1362).
+//
+// `tags: string[]` (issue #11) is UNCHANGED and stays the sole source of truth
+// for membership; this is a parallel array that annotates it with who attached
+// each tag and when. One entry per current tag, in the SAME order as `tags`, so
+// a client can zip the two or index this array directly.
+//
+// CONTRACT: `TagProvenance` = `{ addedBy: string | null; addedAt: string | null }`
+// and the read helper `tagProvenanceFor(asset)` — src/data/asset-repo.ts —
+// persisted at `descriptive.tagProvenance` (`TagProvenanceSchema`,
+// src/data/asset-document.ts, whose members are `z.string().nullable()`).
+// Both members are nullable because "unknown" is a real, expected state, not an
+// error: a tag attached before provenance existed, or on a write path with no
+// resolvable principal, reads `null` rather than a fabricated actor or time.
+const tagInfoSchema = z
+  .array(
+    z.object({
+      tag: z
+        .string()
+        .describe('The tag this entry describes — one of the values in `tags`.'),
+      addedBy: z
+        .string()
+        .nullable()
+        .describe(
+          'Identifier of the principal that attached the tag: the end-user id a ' +
+            'trusted service caller forwarded in `X-User-Id`, or the deployment ' +
+            'principal that authenticated the request. `null` when it is not ' +
+            'known — a tag that predates per-tag provenance, or one attached on a ' +
+            'path with no resolvable principal. Example: `"u-42"`.'
+        ),
+      addedAt: z
+        .string()
+        .nullable()
+        .describe(
+          'RFC 3339 timestamp of when the tag was attached. `null` when it is ' +
+            'not known; no timestamp is ever backfilled for a tag that predates ' +
+            'per-tag provenance. Example: `"2026-06-01T09:30:00.000Z"`.'
+        )
+    })
+  )
+  .describe(
+    'Who attached each of the asset\'s tags, and when — one entry per value in ' +
+      '`tags`, in the same order. Read-only and derived: `tags` remains the sole ' +
+      'source of truth for membership and is unchanged by this field. Absent ' +
+      'exactly when `tags` is absent. Re-adding a tag that is already present ' +
+      'does not change its entry. Example: ' +
+      '`[{"tag":"news","addedBy":"u-42","addedAt":"2026-06-01T09:30:00.000Z"},' +
+      '{"tag":"archive","addedBy":null,"addedAt":null}]`.'
+  );
+
+// The read-contract shape of one `tagInfo` entry (issue #1362), inferred from
+// the published schema above so the projection below cannot drift from it.
+type TagInfoEntry = z.infer<typeof tagInfoSchema>[number];
+
+// Project `tagInfo` for an asset about to be serialized (issue #1362). PURE: no
+// I/O, no mutation — it only reads `tags` + `tagProvenance` off the asset.
+//
+// Mirrors `tags` exactly: `undefined` (member omitted) when the asset carries no
+// `tags` at all, otherwise one entry per tag in `tags` order. The per-tag values
+// come from `tagProvenanceFor` (src/data/asset-repo.ts), which already answers
+// `{ addedBy: null, addedAt: null }` for a tag with no stored entry — that is
+// what makes a legacy asset read cleanly with no data migration.
+function tagInfoFor(asset: Pick<Asset, 'tags' | 'tagProvenance'>): TagInfoEntry[] | undefined {
+  if (asset.tags === undefined) {
+    return undefined;
+  }
+  const provenance = tagProvenanceFor(asset);
+  return asset.tags.map((tag) => ({
+    tag,
+    addedBy: provenance[tag].addedBy,
+    addedAt: provenance[tag].addedAt
+  }));
+}
+
+// Documented request headers for the tag-attaching endpoint (issue #1362), so
+// the forwarded-identity header a trusted back-end-for-frontend sends is part of
+// the PUBLISHED contract (it reaches the generated spec as a `header` parameter
+// via `schema.headers` -> @fastify/swagger `resolveCommonParams`, not by hand
+// editing openapi.json).
+//
+// CONTRACT: `USER_ID_HEADER` = 'x-user-id' and the trust rule in
+// `getActingPrincipal` / `registerPrincipal` (src/auth/principal.ts). The key is
+// the LOWERCASE header name because that is how Node and Fastify present
+// `request.headers`, and HTTP header names are case-insensitive — a caller may
+// send `X-User-Id`.
+//
+// `.passthrough()` is LOAD-BEARING, not stylistic: Fastify assigns the
+// validator's output back over the request part it validated
+// (`if (ret && ret.value) request[paramName] = ret.value`,
+// node_modules/fastify/lib/validation.js), and the zod validator compiler
+// returns `{ value: result.data }` (fastify-type-provider-zod). A default
+// stripping `z.object` would therefore replace `request.headers` with ONLY the
+// declared key, and the handler (plus the auth preHandler that runs after
+// validation) would no longer see `authorization`, `x-jwt`, `x-user-name` or
+// `x-stack-name`. Passthrough keeps every header verbatim.
+//
+// Every member is OPTIONAL and unconstrained beyond "a string", deliberately:
+// `getActingPrincipal` documents that an invalid identity header is IGNORED and
+// never a 400, and validating it here would turn that into a rejected tag write.
+const tagWriteHeadersSchema = z
+  .object({
+    [USER_ID_HEADER]: z
+      .string()
+      .optional()
+      .describe(
+        'End-user identity a TRUSTED fronting service (e.g. a ' +
+          'back-end-for-frontend) asserts on behalf of the person acting, ' +
+          'recorded as `tagInfo[].addedBy` for every tag this request attaches. ' +
+          'Honoured only when the deployment declares its fronting layer trusted ' +
+          '(`OVC_TRUST_ROLE_HEADER=true`); a direct caller\'s value is stripped at the ' +
+          'trust boundary and the authenticated deployment principal is recorded ' +
+          'instead. An absent, or invalid, value is ignored rather than ' +
+          'rejected — it never fails the tag write. Example: `u-42`.'
+      )
+  })
+  .passthrough();
+
+// Documented request headers for the asset-CREATING endpoints (issue #1371), so
+// the identity a trusted back-end-for-frontend forwards — and therefore what
+// ends up in the immutable `createdBy` of the new asset — is part of the
+// PUBLISHED contract rather than lore. Like `tagWriteHeadersSchema` above it
+// reaches the generated spec as `header` parameters via `schema.headers` ->
+// @fastify/swagger `resolveCommonParams`; openapi.json is never hand-edited.
+//
+// CONTRACT: `USER_ID_HEADER` = 'x-user-id' and `USER_NAME_HEADER` =
+// 'x-user-name' with `USER_NAME_MAX_LENGTH` (src/auth/principal.ts), and the
+// trust rule in `getActingPrincipal` / `registerPrincipal` that decides whether
+// either is honoured. Lowercase keys, `.passthrough()`, and every member
+// optional-and-unconstrained for exactly the reasons set out on
+// `tagWriteHeadersSchema` — in particular that an invalid identity header is
+// documented as IGNORED, never a 400, so validating it here would turn a
+// documented no-op into a rejected create.
+const creatorHeadersSchema = z
+  .object({
+    [USER_ID_HEADER]: z
+      .string()
+      .optional()
+      .describe(
+        'End-user identity a TRUSTED fronting service (e.g. a ' +
+          'back-end-for-frontend) asserts on behalf of the person acting, ' +
+          'recorded as the immutable `createdBy.id` of the asset this request ' +
+          'creates. Honoured only when the deployment declares its fronting ' +
+          'layer trusted (`OVC_TRUST_ROLE_HEADER=true`); a direct caller\'s ' +
+          'value is stripped at the trust boundary and the authenticated ' +
+          'deployment principal is recorded instead, so this header cannot be ' +
+          'used to attribute an asset to someone else. An absent, or invalid, ' +
+          'value is ignored rather than rejected — it never fails the create, ' +
+          'it only leaves `createdBy` reading `null`. Example: `u-42`.'
+      ),
+    [USER_NAME_HEADER]: z
+      .string()
+      .optional()
+      .describe(
+        'OPTIONAL display name for the `X-User-Id` above, recorded as ' +
+          '`createdBy.name` on the created asset. Decoration only: it is never ' +
+          'an identity, never compared, never used for authorisation, and never ' +
+          'matched by the `?createdBy=` search filter — `createdBy.id` alone ' +
+          'answers who created an asset. Honoured ONLY alongside a valid, ' +
+          'trusted `X-User-Id`; on its own, or from an untrusted caller, it is ' +
+          'dropped. An absent, over-long (>256 characters) or control-character ' +
+          'value is ignored rather than rejected, and the `name` key is then ' +
+          'simply absent from `createdBy`. Spaces and commas are allowed — real ' +
+          'names contain them. Example: `Alice Example`.'
+      )
+  })
+  .passthrough();
+
+// Creator recorded on an asset at creation time (issue #1369).
+//
+// CONTRACT: `getActingPrincipal(request): ActingPrincipal` with
+// `{ id: string | null; source: ActingPrincipalSource; name: string | null }`
+// (src/auth/principal.ts). It is the single place the trust rule lives:
+//   - a TRUSTED service caller's `X-User-Id` / `X-User-Name` are honoured
+//     (source 'user-id-header'), so the end user the caller acts for is
+//     recorded;
+//   - a DIRECT end-user caller's headers were deleted at the trust boundary
+//     (registerPrincipal's onRequest hook), so its OWN authenticated principal
+//     is recorded instead and the headers cannot be spoofed;
+//   - `id: null` (no principal resolvable on the path at all) records NO
+//     creator — `null`, the same value a pre-#1369 asset reads as — rather than
+//     a fabricated one.
+// `name` is attached only when the helper returned one, so "no display name" is
+// an absent key rather than an empty string.
+function createdByFrom(request: ActingPrincipalRequest): CreatedBy | null {
+  const acting = getActingPrincipal(request);
+  if (acting.id === null) {
+    return null;
+  }
+  return acting.name !== null ? { id: acting.id, name: acting.name } : { id: acting.id };
+}
+
+// Creator on the read contract (issue #1369): `{ id, name? } | null`.
+//
+// CONTRACT: `CreatedBy` (src/data/asset-repo.ts) persisted at
+// `administrative.createdBy` (`CreatedBySchema`, src/data/asset-document.ts).
+// `.default(null)` is what makes a LEGACY asset read cleanly: a document written
+// before #1369 carries no creator, `fromAssetDocument` maps that to `null`, and
+// any asset projection that never set the field at all is serialized as `null`
+// too — so the member is always present on the wire and never fails a read.
+const createdBySchema = z
+  .object({
+    id: z.string().describe(
+      'Identifier of the principal that created the asset: the end-user id a ' +
+        'trusted service caller forwarded, or the deployment principal that ' +
+        'authenticated the create request.'
+    ),
+    name: z
+      .string()
+      .optional()
+      .describe(
+        'Display name of that principal, as supplied at creation time. ' +
+          'Decoration only — never an identity — and omitted when no name was ' +
+          'supplied or the supplied one was not trustworthy.'
+      )
+  })
+  .nullable()
+  .default(null)
+  .describe(
+    'Who created the asset, captured once at creation time alongside ' +
+      '`createdAt`. `null` means no creator was recorded, which on its own ' +
+      'does NOT mean the asset was created anonymously. Three cases read ' +
+      '`null`: an asset created before this field existed; an asset created on ' +
+      'a path with no resolvable principal; and an asset created through an ' +
+      'asset-creating path that does not record a creator yet. The ' +
+      'request-bound creation paths record one: `POST /api/v1/assets` and ' +
+      'ingest by URL (`POST /api/v1/assets/ingest-url`, both the OSC-managed ' +
+      'and the external-backend source). Watch-folder ingest records `null` by ' +
+      'design — it runs with no calling principal and its configuration names ' +
+      'no owning service principal, so there is nothing honest to record. The ' +
+      'child assets created by `POST /api/v1/assets/{id}/clip` and `POST ' +
+      '/api/v1/assets/{id}/export`, and the compatibility encode route (`POST ' +
+      '/api/v1/encore/encoreJobs`), still create assets with `createdBy: null` ' +
+      'even for an authenticated caller, so do not read `null` as "legacy" or ' +
+      'as "no principal was available". IMMUTABLE: the value is the asset\'s ' +
+      'CREATOR and never the last writer — a `createdBy` member sent in a ' +
+      '`PATCH /api/v1/assets/{id}` body is IGNORED (silently stripped by the ' +
+      'request body schema, never a 4xx), and finishing an upload against an ' +
+      'existing asset (`POST /api/v1/assets/{id}/multipart/{uploadId}/' +
+      'complete`, `POST /api/v1/assets/{id}/upload-complete`) likewise leaves ' +
+      'it untouched, so the principal that created the asset and initiated the ' +
+      'upload stays recorded even when a different principal completes it.'
+  );
+
+// Media ID is deliberately NOT a member of this schema (ADR-028 D7, issue
+// #1366). This is a plain `z.object`, so Zod STRIPS unknown keys: a client that
+// sends `mediaId` has it removed here, and `CreateAssetInput`
+// (src/data/asset-repo.ts) carries no such field for it to land in. The
+// published contract agrees — `openapi.json` -> `paths./api/v1/assets/.post
+// .requestBody.content.application/json.schema` is `additionalProperties:
+// false` with no `mediaId` property.
 const createSchema = z.object({
   name: z.string().min(1).max(256),
   // Optional caller-supplied slug (issue #131). Bounded; the repository
@@ -493,9 +837,23 @@ const createSchema = z.object({
 });
 
 // PATCH: all fields optional; at least one is required. `status` is checked
-// against the state machine in the repository layer. `metadata` here is
+// against the state machine in the repository layer. `mediaId` is absent for the
+// same reason it is absent from `createSchema` (ADR-028 D7, issue #1366): it is
+// system-minted provenance under `administrative`, never editorial content, so
+// a supplied value is stripped by this plain `z.object` and `UpdateAssetInput`
+// has no field for it — exactly how `externalIdentifiers` is kept out. `metadata` here is
 // SHALLOW-MERGED into the asset's existing metadata (issue #12) — to replace
 // the whole object use PUT /:id/metadata instead.
+//
+// `createdBy` (issue #1369) is absent for the SAME reason, and the documented
+// choice between the two options the issue allows is IGNORE, not refuse: a
+// supplied `createdBy` is silently stripped here (no 4xx), `UpdateAssetInput`
+// has no member for it to land in, and both repository tiers re-assert the
+// stored value from the existing asset on every patch — so the response carries
+// the unchanged creator. The choice is published on the field itself
+// (`createdBySchema.describe(...)` above), which is what a caller reads, and it
+// matches how every other immutable system-owned field on this route behaves
+// (`mediaId`, `stackName`, `createdAt`) rather than making one of them a 400.
 const updateSchema = z
   .object({
     name: z.string().min(1).max(256).optional(),
@@ -578,6 +936,32 @@ const externalIdParamsSchema = z.object({
     )
 });
 
+// Media ID resolver path param (ADR-028 §6.6, issue #1368). Kept a plain
+// non-empty string rather than a `.regex(MEDIA_ID_PATTERN)`: the accepted wire
+// grammar is DELIBERATELY wider than the canonical stored form — case-insensitive
+// and hyphen-optional (ADR-028 §3.4) — so validation happens AFTER
+// `normaliseMediaId` in the handler, which is what lets `a7kd000001` be accepted
+// and `A7KD-000001` be what is matched. A pattern here would reject exactly the
+// inputs the contract promises to accept. The 400 for a genuinely malformed
+// value is raised by the handler with the `invalid_media_id` code.
+//
+// MAX LENGTH is a cheap denial-of-service bound, not a format rule: the
+// canonical form is 11 characters today and widens one character per decade of
+// asset volume (ADR-028 §3.3), so 64 leaves room for any real identifier while
+// refusing a megabyte of path.
+const mediaIdParamsSchema = z.object({
+  mediaId: z
+    .string()
+    .min(1)
+    .max(64)
+    .describe(
+      'Media ID of the asset: `<CODE>-<NUMBER>` (e.g. `A7KD-000001`). ' +
+        'Case-insensitive, and the hyphen may be omitted (`a7kd000001`); the ' +
+        'code half also folds the Crockford homoglyphs `I`/`L` to `1` and `O` ' +
+        'to `0`. Required, non-empty.'
+    )
+});
+
 // Attach-external-id request body (issue #577, ADR-019). The `{ namespace, id }`
 // pair is the same grammar as the persisted ExternalIdentifierSchema
 // (asset-document.ts): both components REQUIRED and non-empty, so the accepted
@@ -601,6 +985,56 @@ const attachExternalIdBodySchema = z.object({
       'Opaque foreign-key value in that system (UUID / numeric id / slug). ' +
         'Required, non-empty.'
     )
+});
+
+// Waveform index read contract (issue #1388).
+//
+// A PROJECTION of the stored index object (`WaveformIndex` /
+// `WaveformStreamIndexEntry`, src/pipeline/osc-waveform.ts:329-359), not a
+// re-declaration: every field below is copied straight off the stored entry, so
+// the wire contract cannot claim a tuple the generator never wrote.
+//
+// What is deliberately NOT on the wire: `tiers[].objectKey`. The bucket layout
+// (`waveform/<assetId>/stream-<i>/f<tier>.json`) is internal and workspace-
+// prefixed by WorkspaceStorage; a client follows `tiers[].url` — the payload
+// route below — exactly as it follows `/:id/thumbnails/:index`.
+const waveformTierSchema = z.object({
+  // One of f1/f4/f16/f64/f256 (WAVEFORM_TIERS), in f1 buckets per output bucket.
+  tier: z.number().int(),
+  // Number of buckets in this tier's payload.
+  bucketCount: z.number().int(),
+  // Where to GET the binary payload for this (stream, tier).
+  url: z.string()
+});
+
+const waveformStreamSchema = z.object({
+  // The PROBED tuple, copied off TechnicalMetadata.audioTracks[]
+  // (AudioTrack, src/data/asset-repo.ts:344-349) by the generator.
+  index: z.number().int(),
+  codec: z.string(),
+  channels: z.number().int(),
+  sampleRateHz: z.number().int(),
+  // Only present when the probe reported a channel layout — AudioTrack carries
+  // no layout field and it is never derived from `channels`.
+  channelLayout: z.string().optional(),
+  // The exact frame rational the buckets are built on ("30000/1001" stays
+  // exact); 25/1 for an audio-only asset (AUDIO_ONLY_FRAME_RATIONAL).
+  frameRational: z.object({ num: z.number().int(), den: z.number().int() }),
+  // Decode rate actually used, and how many PCM samples make one f1 bucket.
+  analysisRateHz: z.number().int(),
+  samplesPerFrame: z.number().int(),
+  generatedAt: z.string(),
+  tiers: z.array(waveformTierSchema)
+});
+
+// The index itself. `streams: []` is the EMPTY index, and it is a 200, not an
+// error (issue #1388): an asset with no audio, a deployment with
+// WAVEFORM_ENABLED unset, and an asset probed before the step existed all look
+// the same to a reader — the index object is simply absent (waveform.ts,
+// "FLAG OFF => ... no index object is written").
+const waveformIndexSchema = z.object({
+  assetId: z.string(),
+  streams: z.array(waveformStreamSchema)
 });
 
 // 409 response envelope for a per-namespace external-id uniqueness conflict
@@ -726,12 +1160,108 @@ const deliveryResolutionSchema = z.object({
 //                        caller can fetch the raw source to diagnose or
 //                        re-ingest. NEVER `ready`: a consumer that keys off
 //                        `status` must not read a failed asset as playable.
+// Protection signalling for a packaged, PROTECTED asset (ADR-008 §9 "Delivery
+// `drm` block", issue #1266). Purely additive: the block appears only for an
+// asset whose `drm.status` is `protected` on a deployment with `DRM_ENABLED=true`,
+// and `urls.hls` / `urls.dash` are unchanged — the encrypted manifests sit at
+// the same keys and carry their own in-manifest signalling. The block exists so
+// a client can configure its key systems without parsing the manifest first.
+//
+// NO KEY MATERIAL (ADR-008 D4/§10, src/drm/key-provider.ts:107-109 "no HTTP
+// response schema contains key material, including ... the delivery `drm`
+// block"): `keyIds` are key IDENTIFIERS, there is no `key` member, and the
+// schema is a closed `z.object` so the serialiser strips anything else.
+//
+// `system` is a registered common-encryption system id (`DrmSystemId`,
+// src/types/drm.ts) — a UUID, not a product name (CLAUDE.md rule 1 /
+// ADR-008 §5.3, which overrides the short names sketched in §9). Validation is
+// on the shape CPIX fixes (`cpix:UUIDType`) for the same reason
+// `DrmSystemIdSchema` (src/data/asset-document.ts:192) is.
+const deliveryDrmSystemSchema = z.object({
+  system: z.string().regex(DRM_SYSTEM_ID_PATTERN),
+  // Licence service URL for this system, when one is known. Licence requests
+  // never pass through this API — the player talks to the provider directly
+  // (ADR-008 §9 N4), so this is an opaque pass-through value.
+  licenceUrl: z.string().optional(),
+  // Application certificate URL, where the system needs one. `AssetDrm` persists
+  // exactly ONE, unbound to a system (src/data/asset-repo.ts:506), so it is
+  // offered on each signalled entry rather than guessing a binding the asset
+  // does not record; a client uses it for the system whose licence exchange
+  // requires a certificate.
+  certificateUrl: z.string().optional()
+});
+
+const deliveryDrmSchema = z.object({
+  scheme: z.enum(PROTECTION_SCHEMES),
+  systems: z.array(deliveryDrmSystemSchema),
+  // Identifiers only — useful for player diagnostics (ADR-008 §9).
+  keyIds: z.array(z.string())
+});
+
 const deliverySchema = z.object({
   assetId: z.string(),
   status: z.enum(['ready', 'not_configured', 'failed']),
   urls: deliveryUrlsSchema,
   resolution: deliveryResolutionSchema.optional(),
+  // ADDITIVE (issue #1266). Absent — not `null`, not `{}` — whenever DRM is off
+  // on this deployment or the asset is not `protected`, so a pre-#1266 client
+  // and the whole clear path see a byte-identical body.
+  drm: deliveryDrmSchema.optional(),
   expiresAt: z.string()
+});
+
+// `GET /api/v1/assets/:id/drm` (ADR-008 §9 "The `AssetDrm` shape of §8"): the
+// persisted protection state of one asset, field for field as
+// `AssetDrm` (src/data/asset-repo.ts:494-522) declares it. Enum members are the
+// SHARED membership lists (src/types/drm.ts), never retyped strings, so the
+// published contract cannot drift from what is persisted
+// (`AssetDrmSchema`, src/data/asset-document.ts:211-233).
+//
+// Closed `z.object` — the same read-boundary closure routes/drm-config.ts
+// applies to its config view, and the reason the no-key-material guarantee
+// (ADR-008 D4) holds structurally here: there is no `key` member to populate
+// and the serialiser drops anything not listed.
+const assetDrmSchema = z.object({
+  status: z.enum(DRM_STATUSES),
+  providerId: z.string(),
+  scheme: z.enum(PROTECTION_SCHEMES),
+  systems: z.array(z.string()),
+  keyIds: z.array(
+    z.object({ trackGroup: z.enum(TRACK_TYPE_GROUPS), keyId: z.string() })
+  ),
+  licenceUrls: z.record(z.string(), z.string()).optional(),
+  certificateUrl: z.string().optional(),
+  requestedAt: z.string(),
+  protectedAt: z.string().optional(),
+  // Already redacted/truncated upstream (ADR-008 §10) — a provider error body
+  // is never echoed verbatim.
+  error: z.string().optional(),
+  errorCode: z.enum(DRM_ERROR_CODES).optional(),
+  packageJobId: z.string().optional()
+});
+
+// The optional per-request DRM member on POST /:id/package and POST /:id/execute
+// (ADR-008 §9, issue #1266). Field for field `PipelineExecution['drm']`
+// (src/data/pipeline-repo.ts:100), which is what the execution record persists
+// and what the packaging step reads back (`PackagingStepRequest.drm`,
+// src/pipeline/packaging.ts:500).
+//
+// `requested: true` is the only permitted value: absence IS "no protection
+// requested", so there is exactly one representation of the clear path. The
+// three optional members override the stack-level defaults (ADR-008 §5.2).
+//
+// REQUEST INTENT ONLY — no key material and no key identifiers (ADR-008 D4).
+const drmRequestSchema = z.object({
+  requested: z.literal(true),
+  providerId: z.string().min(1).optional(),
+  systems: z
+    .array(
+      z
+        .string()
+        .regex(DRM_SYSTEM_ID_PATTERN, 'must be a registered DRM system id (UUID)')
+    )
+    .optional(),
+  scheme: z.enum(PROTECTION_SCHEMES).optional()
 });
 
 // Unified files view (issue #119). A DERIVED / projection read model over the
@@ -865,8 +1395,71 @@ const thumbnailUrlSchema = z.object({
   objectKey: z.string(),
   url: z.string(),
   expiresAt: z.string(),
-  expiresInSeconds: z.number()
+  expiresInSeconds: z.number(),
+  // Which rendition `objectKey`/`url` actually point at (issue #1304). Equal to
+  // the requested `?size` when that variant was recorded for this frame, and
+  // `full` when it was not — so a caller can tell a served small from a
+  // fallback without a second request. Always present; `full` for every
+  // request that does not pass `?size` and for every pre-#1303 asset.
+  size: z.enum(['small', 'medium', 'full'])
 });
+
+// Thumbnail size selector (issue #1304). The thumbnail is still addressed by
+// its ARRAY INDEX; `size` only chooses which rendition of that index's frame is
+// served, so `thumbnails: string[]`, its ordering and the meaning of an index
+// are all unchanged and a client that never sends `size` sees exactly the
+// pre-#1304 behaviour.
+export const THUMBNAIL_SIZE_PARAMS = ['small', 'medium', 'full'] as const;
+export type ThumbnailSizeParam = (typeof THUMBNAIL_SIZE_PARAMS)[number];
+
+const thumbnailSizeQuerySchema = z.object({
+  size: z
+    .enum(THUMBNAIL_SIZE_PARAMS)
+    .default('full')
+    .describe(
+      'Which rendition of the thumbnail at this index to serve: `small` ' +
+        '(360px wide), `medium` (1280px wide), or `full` — the unscaled ' +
+        'extracted frame, and the default. Scaled renditions exist only for ' +
+        'assets whose extraction ran with THUMBNAIL_MULTI_SIZE=true (issue ' +
+        '#1303). When the requested size was never recorded for this frame ' +
+        '(older assets, or a partial extraction) the FULL-size object is ' +
+        'served instead and the response is still 200 — a missing size is ' +
+        'never a 404. An unrecognised value is rejected with 400.'
+    )
+});
+
+// Resolve (full-size key, requested size) to the object key to serve.
+//
+// CONTRACT verified: `ThumbnailSize` — src/data/asset-repo.ts:457 — is
+// `{ fullObjectKey, variant: 'small' | 'medium', width, objectKey }`, carried on
+// `Asset.thumbnailSizes` (src/data/asset-repo.ts:665) and persisted by
+// `ThumbnailSizeSchema` (src/data/asset-document.ts:101).
+//
+// The lookup goes through those RECORDED entries rather than rewriting the full
+// key into `thumb_<t>s_360.jpg` / `_1280.jpg`, even though that is the naming
+// the extraction pipeline uses (`scaledThumbnailObjectKey`,
+// src/pipeline/thumbnail.ts:148, widths from `THUMBNAIL_SIZE_VARIANTS` —
+// medium 1280, small 360). Only variants whose object was CONFIRMED in storage
+// are ever recorded, and the list is replaced wholesale by every extraction
+// including a flag-off one (asset-repo.ts:1872, pipeline/thumbnail.ts:278), so
+// a recorded entry always names a live object of the current `thumbnails`
+// generation. A key reconstructed by string surgery would, for an asset
+// extracted before #1303 or a frame whose scaled job failed, name an object
+// that does not exist — and this route would hand the caller a signed URL that
+// 404s at the object store instead of a usable image.
+function resolveThumbnailSizeKey(
+  asset: Asset,
+  fullObjectKey: string,
+  size: ThumbnailSizeParam
+): { objectKey: string; size: ThumbnailSizeParam } {
+  if (size === 'full') return { objectKey: fullObjectKey, size: 'full' };
+  const recorded = (asset.thumbnailSizes ?? []).find(
+    (variant) => variant.fullObjectKey === fullObjectKey && variant.variant === size
+  );
+  return recorded
+    ? { objectKey: recorded.objectKey, size }
+    : { objectKey: fullObjectKey, size: 'full' };
+}
 
 // Export / re-wrap request (issue #19): the target container format and an
 // optional name for the new child asset. The supported formats are validated
@@ -1161,12 +1754,20 @@ const tracksSchema = z.object({
 // (which includes archived members by design), and the mutation bodies that
 // echo the stored asset — so the rule is uniform rather than per-route.
 //
+// Since issue #1362 that helper is reached through `assetRead` (below), which
+// composes it with the per-tag `tagInfo` projection: route handlers call the one
+// composed seam and get both derived members, and `retention` keeps exactly the
+// presence rule described above.
+//
 // Exactly TWO responses typed with `assetSchema` do NOT route through the
 // helper, both because they can never carry an archived asset:
 //   - creation responses (`201`): a newly created asset is never `archived`;
 //   - `GET /assets/by-tams-address`: it resolves `ready` assets only.
-// Any NEW route that serializes a stored asset belongs in the first list, not
-// this one, unless it is provably archived-free.
+// Both now call `assetRead` for the sake of `tagInfo` (a created or
+// TAMS-resolved asset CAN carry tags), where the retention half is a documented
+// no-op rather than a behaviour change. Any NEW route that serializes a stored
+// asset belongs in the first list, not this one, unless it is provably
+// archived-free.
 //
 // The rule extends BEYOND this router: `GET /api/v1/search/`
 // (src/routes/search.ts) serves archived assets through `?status=archived` and
@@ -1201,6 +1802,26 @@ const assetSchema = z.object({
   // Human-readable, URL-safe slug (issue #131). Present on assets created after
   // slugs were introduced; absent/undefined for pre-existing slug-less assets.
   slug: z.string().optional(),
+  // Media ID (ADR-028, issue #1366): `<CODE>-<NUMBER>` — a four-character
+  // per-workspace code plus a monotonic running number, zero-padded to six
+  // digits and WIDENING past 999999 (so nothing may assume a fixed length).
+  // READ-ONLY: minted by the repository on create and absent from BOTH
+  // `createSchema` and `updateSchema`, which are plain (non-passthrough) Zod
+  // objects, so a client-supplied `mediaId` is stripped before the body ever
+  // reaches `repo.create`/`repo.update` and `CreateAssetInput`/
+  // `UpdateAssetInput` have no field for it to land in. Optional here because
+  // assets created before #1366 carry none until the backfill runs.
+  mediaId: z
+    .string()
+    .optional()
+    .describe(
+      'Short, human-quotable permanent identifier: a four-character workspace ' +
+        'code (Crockford base32, no I/L/O/U) plus a per-workspace running ' +
+        'number, zero-padded to six digits and widening past 999999 — do not ' +
+        'assume a fixed total length. Minted server-side on create and never ' +
+        'reissued, including after archive or purge. Read-only: a value sent ' +
+        'in a create or update body is ignored.'
+    ),
   description: z.string().optional(),
   status: statusSchema,
   // Editorial review state (issue #134), INDEPENDENT of `status`. Optional so
@@ -1267,6 +1888,26 @@ const assetSchema = z.object({
   // packaging completes; `packagingError` carries the last packaging failure.
   manifestUrls: manifestUrlsSchema.optional(),
   packagingError: z.string().optional(),
+  // The packaged output no longer matches the asset's current renditions
+  // (issue #1290). Present and `true` ONLY after an encode succeeded on an asset
+  // that already had `manifestUrls`, until a package repoints them; absent means
+  // not stale. `manifestUrls` and GET /:id/delivery are deliberately unchanged
+  // while it is set — playback over the previous package keeps working — so this
+  // flag is the only way a caller can tell that `manifestUrls` and `renditions`
+  // describe different encodes. Contract: `Asset.packagedOutputStale`
+  // (src/data/asset-repo.ts), persisted at `structural.packagedOutputStale`
+  // (src/data/asset-document.ts).
+  packagedOutputStale: z
+    .boolean()
+    .optional()
+    .describe(
+      'True when the packaged output (`manifestUrls`, `packagedOutput`) was ' +
+        'produced from an EARLIER encode than the current `renditions` — set ' +
+        'when a re-encode completes and no new package follows it. Omitted ' +
+        '(never false) when the two agree. The manifests are left in place and ' +
+        'keep playing the previous package; re-run packaging to resolve it, ' +
+        'which clears this flag and repoints `manifestUrls`.'
+    ),
   // ABR renditions produced by transcoding (issue #8, redesigned #79). Absent
   // until a transcode job completes; each entry is an embedded variant of this
   // single asset (no child assets).
@@ -1283,11 +1924,21 @@ const assetSchema = z.object({
   subtitleTracks: z.array(subtitleTrackOutSchema).optional(),
   // First-class tags (issue #11). Absent until the first tag is set.
   tags: z.array(z.string()).optional(),
+  // Per-tag provenance (issue #1362), published NEXT TO the unchanged `tags`
+  // above rather than inside it, so no existing client that reads `tags` as a
+  // `string[]` is affected. Derived at read time by `tagInfoFor` from the stored
+  // `tagProvenance` map — see tagInfoSchema. Optional for the same reason `tags`
+  // is: it is absent exactly when `tags` is.
+  tagInfo: tagInfoSchema.optional(),
   // Per-asset retention window (issue #1034). Derived, read-only, and present
   // ONLY while `status === "archived"` — see retentionWindowSchema above. It is
   // not persisted on the asset document and is never accepted from a client.
   retention: retentionWindowSchema.optional(),
   createdAt: z.string(),
+  // WHO created the asset (issue #1369), published next to WHEN. Always present
+  // on every single-asset read, every list page and the search projection;
+  // `null` for an asset with no recorded creator. See createdBySchema above.
+  createdBy: createdBySchema,
   updatedAt: z.string()
 });
 
@@ -1354,6 +2005,16 @@ type AssetsRouterOptions = {
   // Defaults to the real fire-and-forget detector.
   detectScenes?: typeof detectScenes;
   sceneDetectDeps?: Partial<DetectScenesDeps>;
+  // Waveform step (issue #1387). A TAGGED runner factory, like
+  // `thumbnailExtractor`, so the per-stack object-store credentials the
+  // ffmpeg-s3 job body needs are supplied at request time. OFF BY DEFAULT at two
+  // independent levels: absent here (no OSC context / no storage) => the step is
+  // never dispatched, and present but `WAVEFORM_ENABLED !== 'true'` => the
+  // orchestrator returns an empty index without minting a URL or creating a job.
+  waveformStep?: RunnerOption<WaveformStepRunner>;
+  // Injectable orchestrator runner + extra deps (tests stub the step/TTL/clock).
+  generateWaveforms?: typeof generateWaveforms;
+  waveformDeps?: Partial<GenerateWaveformsDeps>;
   // Encore transcode client (issue #8). When absent, POST /:id/transcode
   // responds 501 (Encore not configured on this deployment).
   encore?: EncoreClient;
@@ -1408,6 +2069,17 @@ type AssetsRouterOptions = {
   clipDeps?: Partial<ClipDeps>;
   // HLS/DASH packaging (issue #9). When present, POST /:id/package is enabled.
   packaging?: import('../pipeline/packaging.js').PackagingService;
+  // The packaging runner whose CAPABILITY answer decides whether a DRM-requesting
+  // package/execute can be accepted at all (ADR-008 §7.1/D8, issue #1263; the
+  // route gate is issue #1266). OPTIONAL: the runner this deployment actually
+  // has is the clear Valkey queue (`makeOscPackagerQueue`, src/main.ts), whose
+  // honest answer is `NO_ENCRYPTION_CAPABILITY` (src/pipeline/packaging.ts:344,
+  // verified against the packaging library's own argv/config/queue surfaces), so
+  // an unwired router behaves exactly as that runner would — `409 drm_unsupported`
+  // for a DRM request, and completely unchanged for every clear one. A deployment
+  // that gains an encrypting runner wires it here and is answered by its own
+  // probe, never by a cached or assumed value.
+  packagingRunner?: EncryptingPackagingRunner;
   // Redis for resolving Encore instance URL at packaging time.
   packagingRedis?: import('ioredis').Redis;
   // Per-stack replacements for `packagingRedis` (every scaler key lives on the
@@ -1515,6 +2187,10 @@ type AssetsRouterOptions = {
   // src/pipeline/asset-delivery.ts). Production reads it from the resolved
   // stack (`request.connections.s3Config.endpoint`,
   // src/services/workspace-stack.ts:152); injectable here for tests.
+  //
+  // Issue #1280: the SAME endpoint is the one a package/execute job's output
+  // would be relocated on, so it is also what a job-submit destination claim is
+  // compared against (`stackStorageEndpointFor` / resolveJobDestination).
   deliveryEndpoint?: string;
 };
 
@@ -1865,6 +2541,10 @@ function purgeableObjectIdentities(asset: Asset, sourceBucket: string): Set<stri
   for (const rendition of asset.renditions ?? []) add(rendition.objectKey);
   for (const track of asset.subtitleTracks ?? []) add(track.objectKey);
   for (const thumb of asset.thumbnails ?? []) add(thumb);
+  // Scaled thumbnail variants (issue #1303) are objects this purge removes too
+  // (archived-asset-purge-sweep.ts step 4), so they belong in the ownership
+  // comparison. Empty unless the asset was extracted multi-size.
+  for (const size of asset.thumbnailSizes ?? []) add(size.objectKey);
   return ids;
 }
 
@@ -2076,6 +2756,51 @@ function notConfiguredDelivery(
     urls: {},
     ...(resolution ? { resolution } : {}),
     expiresAt
+  };
+}
+
+// The delivery response's optional `drm` block (ADR-008 §9, issue #1266).
+//
+// A pure PROJECTION of the persisted `AssetDrm` (src/data/asset-repo.ts:494-522)
+// — no parameter-store read, no provider call, no I/O of any kind, so an
+// unprotected or flag-off delivery response costs exactly what it did before.
+//
+// Returns undefined (so the caller omits the key entirely rather than sending
+// `null` or `{}`) unless BOTH hold:
+//   - `DRM_ENABLED` is on. Checked at CALL time via the shared `drmEnabled()`
+//     gate, never cached. With the flag off `fromAssetDocument` does not even
+//     read the persisted block onto the domain object (src/data/asset-document.ts:963),
+//     so this is the second independent gate, not the only one.
+//   - `drm.status === 'protected'`. A `pending` / `failed` / `unsupported`
+//     protection has no encrypted package to signal, and advertising key
+//     systems for clear output would make a player fail where it would
+//     otherwise play. The lifecycle detail of those states is what
+//     `GET /:id/drm` is for.
+//
+// NO KEY MATERIAL (ADR-008 D4): `keyIds` carries the key IDENTIFIERS persisted
+// on the asset, deduplicated (one key may bind several track groups) and in
+// first-seen order so the value is deterministic. `AssetDrm` has no `key`
+// member, so there is nothing else here to leak.
+function deliveryDrmFor(
+  asset: { drm?: AssetDrm }
+): z.infer<typeof deliveryDrmSchema> | undefined {
+  if (!drmEnabled()) return undefined;
+  const drm = asset.drm;
+  if (!drm || drm.status !== 'protected') return undefined;
+  const keyIds = [...new Set(drm.keyIds.map((k) => k.keyId))];
+  return {
+    scheme: drm.scheme,
+    systems: drm.systems.map((system) => {
+      const licenceUrl = drm.licenceUrls?.[system];
+      return {
+        system,
+        ...(licenceUrl !== undefined ? { licenceUrl } : {}),
+        ...(drm.certificateUrl !== undefined
+          ? { certificateUrl: drm.certificateUrl }
+          : {})
+      };
+    }),
+    keyIds
   };
 }
 
@@ -2320,6 +3045,26 @@ export const assetsRouter: FastifyPluginAsync<AssetsRouterOptions> = async (fast
     return retention ? { ...asset, retention } : asset;
   }
 
+  // THE seam every `assetSchema` response goes through (issue #1362). It
+  // composes the two derived, read-only projections — the archived-asset
+  // `retention` window (issue #1034, above) and per-tag `tagInfo` — so a stored
+  // asset is serialized the same way from every route instead of each handler
+  // remembering which projections exist. Nothing is persisted and the stored
+  // asset is never mutated: both members are computed from the asset itself.
+  //
+  // Unlike `withRetentionWindow` alone, this is applied to the creation (201)
+  // responses too: a create may carry `tags` (POST / with `tags`, clip, export),
+  // so those bodies need `tagInfo` for the same reason the reads do. The
+  // retention half stays a no-op there — a newly created asset is never
+  // `archived` — so adding them changes nothing about `retention`.
+  function assetRead(
+    asset: Asset
+  ): Asset & { retention?: AssetRetentionWindow; tagInfo?: TagInfoEntry[] } {
+    const withRetention = withRetentionWindow(asset);
+    const tagInfo = tagInfoFor(asset);
+    return tagInfo ? { ...withRetention, tagInfo } : withRetention;
+  }
+
   // Best-effort operational log sink (issue #995). Undefined => pipeline steps
   // run without appending to the log store GET /api/v1/logs reads.
   const pipelineLog = opts.pipelineLog;
@@ -2544,16 +3289,25 @@ export const assetsRouter: FastifyPluginAsync<AssetsRouterOptions> = async (fast
   // extractor re-enters it so a detached extraction resolves the right stack's
   // repositories even once the ambient request context is gone. Omit it and the
   // extractor keeps today's behaviour (ambient context, else first-listed stack).
+  //
+  // `request` is only needed for the OPTIONAL waveform step (issue #1387), whose
+  // runner factory is built from `request.connections` — request-scoped state
+  // captured synchronously here, exactly as `triggerThumbnail` does, so it stays
+  // correct for a non-default `x-stack-name` even when the extraction itself
+  // settles in a detached continuation. Omit it and the waveform step simply
+  // does not run; extraction is unchanged.
   function triggerExtraction(
     assetId: string,
     objectKey: string,
     externalSource?: ExternalProbeSource,
     storage?: WorkspaceStorage,
-    stackName?: string
+    stackName?: string,
+    request?: import('fastify').FastifyRequest
   ): boolean {
     if (!opts.probe || !storageFor) {
       return false;
     }
+    const extractStorage = storage ?? storageFor();
     void extractRunner(
       {
         assetId,
@@ -2563,13 +3317,59 @@ export const assetsRouter: FastifyPluginAsync<AssetsRouterOptions> = async (fast
       },
       {
         assets: repo,
-        storage: storage ?? storageFor(),
+        storage: extractStorage,
         probe: opts.probe,
         stackLog: app.log,
+        ...(request ? waveformHook(extractStorage, request) : {}),
         ...opts.extractDeps
       }
     );
     return true;
+  }
+
+  // The waveform hook handed to the extractor (issue #1387): dispatched detached
+  // after a SUCCESSFUL probe, with the storage handle the extraction itself used
+  // (so the payloads land on the same stack as the source bytes).
+  //
+  // Returns `{}` — no hook at all — when the step is not configured for this
+  // deployment, or when the stack this request resolved has no object-store
+  // credentials to build the ffmpeg-s3 job body from. An unresolvable factory is
+  // logged and skipped, never thrown: this is a fire-and-forget optional step,
+  // and throwing here would fail the extraction it hangs off.
+  //
+  // The WAVEFORM_ENABLED flag is NOT checked here; `generateWaveforms` checks it
+  // and returns an empty index without minting a URL or creating a job, so the
+  // off path stays in one place.
+  function waveformHook(
+    storage: WorkspaceStorage,
+    request: import('fastify').FastifyRequest
+  ): Pick<ExtractDeps, 'waveform'> {
+    if (!opts.waveformStep) return {};
+    let step: WaveformStepRunner;
+    try {
+      step = resolveRunnerOption(
+        opts.waveformStep,
+        requestRunnerS3Config(request),
+        'waveformStep'
+      );
+    } catch (err) {
+      if (err instanceof RunnerFactoryUnresolvedError) {
+        request.log.error({ err }, 'skipping waveform step: runner factory could not be resolved');
+        return {};
+      }
+      throw err;
+    }
+    const waveformRunner = opts.generateWaveforms ?? generateWaveforms;
+    return {
+      waveform: (params) => {
+        void waveformRunner(params, {
+          storage,
+          run: step,
+          logger: { warn: (...a: unknown[]) => request.log.warn({ waveform: a }, 'waveform step') },
+          ...opts.waveformDeps
+        });
+      }
+    };
   }
 
   // Synchronous re-drive of technical metadata extraction (issue #281). Unlike
@@ -2581,21 +3381,34 @@ export const assetsRouter: FastifyPluginAsync<AssetsRouterOptions> = async (fast
   // extractor never throws (it records failures on the asset), so callers read
   // back the asset to learn whether recovery succeeded. Assumes probe + storage
   // are configured (the route checks this before calling).
+  //
+  // `request` carries the SAME optional waveform step as `triggerExtraction`
+  // (issue #1387, PR #1410 review finding A). The re-drive is a re-probe, so it
+  // must refresh `waveform/<assetId>/index.json` too — otherwise a recovered
+  // asset gets fresh `technicalMetadata` while the stored index keeps the
+  // previous probe's tuple and its orphan payloads are never reconciled, which
+  // is exactly the invariant osc-waveform.ts / waveform.ts claim is structural.
+  // The storage handle is hoisted into a local and shared with the hook so the
+  // payloads land on the same stack as the probed source bytes. Omit `request`
+  // and the waveform step simply does not run; extraction is unchanged.
   async function runExtractionSync(
     assetId: string,
     objectKey: string,
-    stackName?: string
+    stackName?: string,
+    request?: import('fastify').FastifyRequest
   ): Promise<void> {
     if (!opts.probe || !storageFor) {
       return;
     }
+    const extractStorage = storageFor();
     await extractRunner(
       { assetId, objectKey, ...(stackName ? { stackName } : {}) },
       {
         assets: repo,
-        storage: storageFor(),
+        storage: extractStorage,
         probe: opts.probe,
         stackLog: app.log,
+        ...(request ? waveformHook(extractStorage, request) : {}),
         ...opts.extractDeps
       }
     );
@@ -2799,6 +3612,18 @@ export const assetsRouter: FastifyPluginAsync<AssetsRouterOptions> = async (fast
     return true;
   }
 
+  // The object-storage endpoint THIS request's bytes live on: the resolved
+  // stack's `s3Config.endpoint` (src/services/workspace-stack.ts:152), with the
+  // injectable `deliveryEndpoint` option taking precedence exactly as the
+  // delivery route reads it. Used to refuse a job whose named output destination
+  // is registered at a different endpoint (issue #1280). Undefined when no stack
+  // storage is resolved for the request.
+  function stackStorageEndpointFor(request: {
+    connections?: { s3Config?: { endpoint: string } | undefined } | null;
+  }): string | undefined {
+    return opts.deliveryEndpoint ?? request.connections?.s3Config?.endpoint;
+  }
+
   // Resolve a package/publish job's requested output destination into the single
   // per-execution `destinationBucket` string the ADR-011 relocation path already
   // consumes. Accepts AT MOST ONE of three mutually-exclusive output-destination
@@ -2824,6 +3649,14 @@ export const assetsRouter: FastifyPluginAsync<AssetsRouterOptions> = async (fast
   // or backend_role). When none is supplied the job uses the provisioned default
   // (fully backwards compatible).
   //
+  // EXTERNAL ENDPOINT (issue #1280): either NAMED path may resolve to a backend
+  // registered at its own `endpointUrl`. The relocation this resolver feeds has
+  // no way to reach that endpoint — it copies with the stack's own storage client
+  // to a bucket NAME (see `jobDestinationEndpointRefusal`,
+  // src/pipeline/asset-delivery.ts) — so such a job is refused here with the SAME
+  // 422 `destination_unreachable` shape POST /:id/deliver returns, instead of
+  // being accepted and writing its output to the wrong store.
+  //
   // Returns:
   //   { ok: true, destinationBucket } — the resolved override string (or
   //     undefined when none was supplied: the job uses the provisioned default).
@@ -2839,10 +3672,35 @@ export const assetsRouter: FastifyPluginAsync<AssetsRouterOptions> = async (fast
       // `destination` carries a template. Ignored on the inline-override and
       // externalBackend paths (which are not templated).
       assetId?: string;
+      // The object-storage endpoint THIS request's stack is authenticated
+      // against (`WorkspaceConnections.s3Config.endpoint`,
+      // src/services/workspace-stack.ts:152), used to refuse a named
+      // destination/backend registered at a DIFFERENT endpoint (issue #1280).
+      // Undefined (no resolved stack storage) leaves the pre-#1280 behaviour
+      // unchanged — see `jobDestinationEndpointRefusal`.
+      stackStorageEndpoint?: string;
     },
     reply: import('fastify').FastifyReply
   ): Promise<{ ok: true; destinationBucket?: string } | { ok: false }> {
-    const { destination, externalBackend, destinationBucket, assetId } = args;
+    const { destination, externalBackend, destinationBucket, assetId, stackStorageEndpoint } =
+      args;
+    // Refuse a job whose named destination/backend declares an endpoint this
+    // API cannot write output to (issue #1280). Same 422 `destination_unreachable`
+    // envelope the delivery route sends (DELIVERY_FAILURE_RESPONSE,
+    // src/routes/assets.ts:933) so one error code covers "this destination is
+    // not writable from here" on both surfaces.
+    function refuseExternalEndpoint(
+      ref: string,
+      endpointUrl: string | undefined
+    ): boolean {
+      const refusal = jobDestinationEndpointRefusal(endpointUrl, stackStorageEndpoint);
+      if (!refusal) return false;
+      reply.code(422).send({
+        error: 'destination_unreachable',
+        message: `destination "${ref}" cannot receive this job's output: ${refusal}`
+      });
+      return true;
+    }
     // Mutual exclusion across all three output-destination expressions: at most
     // ONE may be supplied. More than one is ambiguous -> 400 (issue #573 / #549).
     // Each feature keeps its own pre-existing 400 error shape rather than a new
@@ -2913,6 +3771,12 @@ export const assetsRouter: FastifyPluginAsync<AssetsRouterOptions> = async (fast
         });
         return { ok: false };
       }
+      // Issue #1280: the backend is write-capable in role terms, but if it lives
+      // at its own endpoint the relocation cannot reach it — refuse rather than
+      // resolve a destination whose output would land on our own store.
+      if (refuseExternalEndpoint(externalBackend, record.endpointUrl)) {
+        return { ok: false };
+      }
       return { ok: true, destinationBucket: backendOutputDestination(record) };
     }
 
@@ -2931,6 +3795,23 @@ export const assetsRouter: FastifyPluginAsync<AssetsRouterOptions> = async (fast
         message: 'storage-backend registry is not configured'
       });
       return { ok: false };
+    }
+    // Issue #1280: read the destination RECORD first so its `endpointUrl` can be
+    // checked before resolution — `resolveDestinationBucket` returns only the
+    // `<bucket>/<prefix>/` string (storage-backend-registry.ts:983-998), which
+    // carries no endpoint. Resolved through the SAME `resolveForOutput` the
+    // delivery route uses for this purpose (assets.ts, POST /:id/deliver), under
+    // the SAME workspace namespace this path resolves the bucket in. An unknown
+    // reference (or the implicit default) answers undefined and falls through to
+    // resolveDestinationBucket's own, unchanged error semantics.
+    if (stackStorageEndpoint !== undefined && stackStorageEndpoint.length > 0) {
+      const record = await opts.storageBackendRegistry.resolveForOutput(
+        STACK_CONFIG_NAMESPACE,
+        destination
+      );
+      if (record && refuseExternalEndpoint(destination, record.endpointUrl)) {
+        return { ok: false };
+      }
     }
     try {
       const resolved = await opts.storageBackendRegistry.resolveDestinationBucket(
@@ -2960,6 +3841,69 @@ export const assetsRouter: FastifyPluginAsync<AssetsRouterOptions> = async (fast
     }
   }
 
+  // Gate for the optional `drm` member on POST /:id/package and POST /:id/execute
+  // (ADR-008 §9, issue #1266). Returns true when the request was REFUSED (a
+  // response has been sent and the caller must return immediately), false when
+  // there is nothing to refuse — including the clear path, which never reaches
+  // the probe at all and is therefore byte-identical to its pre-#1266 behaviour.
+  //
+  // ORDER IS THE CONTRACT, and it is the SAME order `enqueuePackagingStep`
+  // (src/pipeline/packaging.ts:594-612) applies later for the same reasons:
+  //   1. `DRM_ENABLED` off -> the uniform `501 not_configured` every DRM route
+  //      answers (`drmGateClosed`), with no capability probe and no I/O. The
+  //      member is still ACCEPTED by the body schema so the refusal is an
+  //      explicit 501 rather than a validation error that hides which feature
+  //      is off.
+  //   2. The runner cannot encrypt at all -> `409 drm_unsupported`.
+  //   3. The runner can encrypt but not with the requested scheme, or for none
+  //      of the requested systems -> the same `409 drm_unsupported`, differing
+  //      only in message. Both are the same class of failure: the capability
+  //      answer does not cover the request.
+  // Every refusal therefore happens BEFORE an execution record is created and
+  // long before any key could be minted, and every message is the shared
+  // operator-facing constant — no system id, scheme or key material in a
+  // response body (ADR-008 §10).
+  //
+  // SCOPE: this gate answers "could the deployment's runner do this?" ONLY.
+  // Passing it does NOT mean the calling path can carry the request — the
+  // direct `encoreJobId` enqueue on POST /:id/package cannot, and refuses
+  // separately (`DRM_DIRECT_ENQUEUE_UNSUPPORTED_REFUSAL`) right after this gate.
+  async function drmRequestRefused(
+    drm: z.infer<typeof drmRequestSchema> | undefined,
+    reply: import('fastify').FastifyReply
+  ): Promise<boolean> {
+    if (!drm) return false;
+    if (drmGateClosed(reply)) return true;
+    // Probed fresh on every request (`probeEncryptionCapability` exists so the
+    // "never cached" constraint of #1263 has one place it can be read); the
+    // unwired case is the clear queue's own answer, not an assumption.
+    const caps: PackagingCapabilities = opts.packagingRunner
+      ? await probeEncryptionCapability(opts.packagingRunner)
+      : {
+          encryption: NO_ENCRYPTION_CAPABILITY.encryption,
+          schemes: [...NO_ENCRYPTION_CAPABILITY.schemes],
+          systems: [...NO_ENCRYPTION_CAPABILITY.systems]
+        };
+    const refuse = (refusal: typeof DRM_UNSUPPORTED_REFUSAL): true => {
+      reply
+        .code(refusal.status)
+        .send({ error: refusal.error, message: refusal.message });
+      return true;
+    };
+    if (!caps.encryption) return refuse(DRM_UNSUPPORTED_REFUSAL);
+    if (drm.scheme !== undefined && !caps.schemes.includes(drm.scheme)) {
+      return refuse(DRM_SCHEME_UNSUPPORTED_REFUSAL);
+    }
+    if (
+      drm.systems !== undefined &&
+      drm.systems.length > 0 &&
+      !drm.systems.some((system) => caps.systems.includes(system))
+    ) {
+      return refuse(DRM_SYSTEMS_UNSUPPORTED_REFUSAL);
+    }
+    return false;
+  }
+
   // Start a named built-in pipeline against an asset, executing the first step
   // immediately. Returns the created PipelineExecution, or undefined after
   // having sent an error response via `reply`. Callers must not send again when
@@ -2977,7 +3921,16 @@ export const assetsRouter: FastifyPluginAsync<AssetsRouterOptions> = async (fast
     // execution record so #208 (packager relocation) and #210 (delivery) can
     // resolve the destination actually used. When undefined, later stages fall
     // back to the provisioned instance-level default (backwards compatible).
-    destinationBucket?: string
+    destinationBucket?: string,
+    // Optional per-execution DRM request (ADR-008 §8/§9, issue #1266), mirroring
+    // `destinationBucket` above in every respect: validated at the edge, already
+    // gated by `drmRequestRefused`, and persisted on the execution record so the
+    // later `package` step resolves what the caller actually asked for
+    // (`PackagingStepRequest.drm`, src/pipeline/packaging.ts:500) instead of
+    // re-deriving it. `PipelineRepository.create` drops it unless `DRM_ENABLED`
+    // is on (src/data/pipeline-repo.ts:126-130), so a flag-off execution record
+    // is identical to a pre-#1259 one.
+    drm?: import('../data/pipeline-repo.js').PipelineExecution['drm']
   ): Promise<import('../data/pipeline-repo.js').PipelineExecution | undefined> {
     const pipelineRepo = opts.pipelineRepository;
     if (!pipelineRepo) {
@@ -3376,7 +4329,8 @@ export const assetsRouter: FastifyPluginAsync<AssetsRouterOptions> = async (fast
       assetId: asset.id,
       pipelineName,
       steps,
-      ...(destinationBucket !== undefined ? { destinationBucket } : {})
+      ...(destinationBucket !== undefined ? { destinationBucket } : {}),
+      ...(drm !== undefined ? { drm } : {})
     });
     const now = () => new Date().toISOString();
     const stepsCopy: StepExecution[] = execution.steps.map((s) => ({ ...s }));
@@ -3426,7 +4380,7 @@ export const assetsRouter: FastifyPluginAsync<AssetsRouterOptions> = async (fast
         if (step.name === 'extract-metadata') {
           // asset.stackName (issue #1097): the detached probe re-enters the
           // stack the asset actually lives on.
-          triggerExtraction(asset.id, sourceObjectKey, undefined, undefined, asset.stackName);
+          triggerExtraction(asset.id, sourceObjectKey, undefined, undefined, asset.stackName, request);
           stepsCopy[i] = { ...step, status: 'done', startedAt: now(), completedAt: now() };
           logSettledStep(step.name, 'done');
           continue;
@@ -3778,9 +4732,36 @@ export const assetsRouter: FastifyPluginAsync<AssetsRouterOptions> = async (fast
 
   app.post(
     '/',
-    { schema: { body: createSchema, response: { 201: assetSchema } } },
+    {
+      schema: {
+        // Forwarded-identity headers (issue #1371): documented here because this
+        // is the path whose `createdBy` they determine.
+        headers: creatorHeadersSchema,
+        body: createSchema,
+        response: { 201: assetSchema }
+      }
+    },
     async (request, reply) => {
-      const asset = await repo.create(request.body);
+      // Per-tag provenance (issue #1360). Creation-time tags are NEW on the
+      // asset by definition, so they record the acting principal and the write
+      // time — the same actor POST /:id/tags and PATCH /:id record. The field is
+      // added ONLY when `tags` is present, so a create without tags produces a
+      // byte-identical document to before. CONTRACT: `CreateAssetInput.tagsAddedBy`
+      // (`string | null | undefined`), src/data/asset-repo.ts:872.
+      //
+      // Immutable creator (issue #1369). Recorded from the acting principal —
+      // NOT from the request body, which has no `createdBy` member (plain
+      // `z.object` createSchema strips one) — so a client cannot claim to be
+      // someone else. `null` when no principal is resolvable, which stores
+      // nothing and reads back as `null`. CONTRACT: `CreateAssetInput.createdBy`
+      // (`CreatedBy | null | undefined`), src/data/asset-repo.ts.
+      const asset = await repo.create({
+        ...request.body,
+        ...(request.body.tags !== undefined
+          ? { tagsAddedBy: tagActorFrom(request) }
+          : {}),
+        createdBy: createdByFrom(request)
+      });
       // Audit: asset created (issue #564). One entry, targetId = new asset id.
       emitAudit(
         audit,
@@ -3793,7 +4774,10 @@ export const assetsRouter: FastifyPluginAsync<AssetsRouterOptions> = async (fast
         },
         request.log
       );
-      return reply.code(201).send(asset);
+      // `tagInfo` for creation-time tags (issue #1362): a create that carried
+      // `tags` has just stamped provenance for every one of them, so the 201
+      // body publishes it from the same seam the reads use.
+      return reply.code(201).send(assetRead(asset));
     }
   );
 
@@ -3805,8 +4789,10 @@ export const assetsRouter: FastifyPluginAsync<AssetsRouterOptions> = async (fast
   app.post(
     '/ingest-url',
     {
-      
       schema: {
+        // Same forwarded-identity headers as POST / (issue #1371): ingest by URL
+        // is the other creation path that records a creator.
+        headers: creatorHeadersSchema,
         body: ingestUrlSchema,
         response: { 202: ingestAcceptedSchema, 400: errorSchema, 413: errorSchema, 501: errorSchema }
       }
@@ -3862,10 +4848,28 @@ export const assetsRouter: FastifyPluginAsync<AssetsRouterOptions> = async (fast
         const extFallbackName =
           decodeURIComponent(source.objectKey.split('/').filter(Boolean).pop() ?? '') ||
           source.bucket;
+        // Per-tag provenance (issue #1360). DECISION: this ingest-by-URL branch
+        // is a normal authenticated operator request — the tags come from the
+        // request body, not from a background worker — so it records the SAME
+        // actor as POST / and POST /:id/tags rather than leaving `addedBy: null`.
+        // Added only when `tags` was supplied, so a tagless ingest is unchanged.
+        // CONTRACT: `CreateAssetInput.tagsAddedBy`, src/data/asset-repo.ts:872.
+        //
+        // Immutable creator (issue #1370, completing #1369). URL-pull ingest is a
+        // request-bound asset-creating path, so it records the creator through the
+        // SAME single mechanism `POST /` uses — `createdByFrom` -> the ONE
+        // `getActingPrincipal` helper (src/auth/principal.ts) — rather than a
+        // second one. Nothing is read from the request body: `ingestUrlSchema`
+        // has no `createdBy` member, so a caller still cannot claim to be someone
+        // else. `null` when no principal is resolvable, which stores nothing and
+        // reads back as `null`. CONTRACT: `CreateAssetInput.createdBy`
+        // (`CreatedBy | null | undefined`), src/data/asset-repo.ts.
         const extAsset = await repo.create({
           name: title ?? name ?? extFallbackName,
           description,
-          tags
+          tags,
+          ...(tags !== undefined ? { tagsAddedBy: tagActorFrom(request) } : {}),
+          createdBy: createdByFrom(request)
         });
         // Audit: asset created (issue #999, instrumentation convention of #564).
         // Same shape as POST / (assets.ts:2762-2772) — one entry, targetId = the
@@ -3941,7 +4945,7 @@ export const assetsRouter: FastifyPluginAsync<AssetsRouterOptions> = async (fast
         // Fire-and-forget probe against the external source (job reads in place).
         // Carries the job's persisted stack (issue #1097) so the detached probe's
         // asset write resolves this stack and not the first-listed one.
-        triggerExtraction(extAsset.id, extObjectKey, source, undefined, extJob.stackName);
+        triggerExtraction(extAsset.id, extObjectKey, source, undefined, extJob.stackName, request);
         return reply.code(202).send({ assetId: extAsset.id, jobId: extJob.id });
       }
 
@@ -3961,10 +4965,23 @@ export const assetsRouter: FastifyPluginAsync<AssetsRouterOptions> = async (fast
       // legacy `name` alias becomes `descriptive.title`; `tags` becomes
       // `descriptive.tags` — the repository normalizes tags identically to
       // POST /:id/tags, so a later GET returns the submitted values verbatim.
+      // Per-tag provenance (issue #1360). DECISION: same as the external-backend
+      // branch above — an operator-initiated pull with body-supplied tags records
+      // the acting principal, so provenance does not depend on which ingest
+      // branch served the request. CONTRACT: `CreateAssetInput.tagsAddedBy`,
+      // src/data/asset-repo.ts:872.
+      //
+      // Immutable creator (issue #1370): recorded here for the SAME reason and by
+      // the SAME `createdByFrom` -> `getActingPrincipal` mechanism as the
+      // external-backend branch above and `POST /`, so which ingest branch served
+      // the request cannot change who the asset says created it. CONTRACT:
+      // `CreateAssetInput.createdBy`, src/data/asset-repo.ts.
       const asset = await repo.create({
         name: title ?? name ?? fallbackName,
         description,
-        tags
+        tags,
+        ...(tags !== undefined ? { tagsAddedBy: tagActorFrom(request) } : {}),
+        createdBy: createdByFrom(request)
       });
       // Audit: asset created (issue #999). Identical shape + placement to the
       // external-backend branch above and to POST / (assets.ts:2762-2772), so an
@@ -4088,7 +5105,7 @@ export const assetsRouter: FastifyPluginAsync<AssetsRouterOptions> = async (fast
           runWithPersistedStack(job.stackName, async () => {
             const settled = await repo.get(asset.id);
             if (settled?.status === 'processing') {
-              triggerExtraction(asset.id, objectKey, undefined, pullStorage, job.stackName);
+              triggerExtraction(asset.id, objectKey, undefined, pullStorage, job.stackName, request);
               // Same `pullStorage` handle, for the same reason (issue #1051
               // review): this runs AFTER the request's work has settled, so
               // `storageFor()` can have aged past the resolver TTL and would throw
@@ -4136,7 +5153,7 @@ export const assetsRouter: FastifyPluginAsync<AssetsRouterOptions> = async (fast
       // Same derived `retention` member as GET /:id (issue #1034), so a client
       // listing `?status=archived` reads the window from the same contract
       // instead of re-deriving it per row. Non-archived items are untouched.
-      return { ...page, items: page.items.map(withRetentionWindow) };
+      return { ...page, items: page.items.map(assetRead) };
     }
   );
 
@@ -4146,13 +5163,21 @@ export const assetsRouter: FastifyPluginAsync<AssetsRouterOptions> = async (fast
   // TAMS address lookup, pagination) over the wired search projection (#345).
   //
   // This endpoint predates that contract and only ever accepted `q` (a free-text
-  // term matched over name/description via AssetRepository.search). Its match
-  // semantics are IDENTICAL to the canonical endpoint's `q` tier (proven by the
-  // #345 parity regression, test/search-parity.test.ts), so it answers the same
-  // asset set for the same query and never returns silently-empty where the
-  // canonical one would answer. It is retained as a backward-compatible alias and
-  // marked `deprecated` in the OpenAPI spec; callers should migrate to
-  // `GET /api/v1/search/?q=<term>`, which additionally returns `{ total, page }`.
+  // term matched over name/description via AssetRepository.search). For an
+  // ALL-ASCII query its match semantics equal the canonical endpoint's `q` tier
+  // (the #345 parity regression, test/search-parity.test.ts, covers that case),
+  // so it does not return silently-empty where the canonical one would answer.
+  //
+  // They are NOT identical for an accented query. Since issue #1406 the canonical
+  // `q` tier folds accents on both sides (search-repo.ts foldForSearch, except
+  // `å ä ö`), while this alias still resolves `q` through a plain lower-cased
+  // substring match over the raw stored strings (asset-repo.ts search() /
+  // couch-asset-repo.ts search()) — so `cafe` finds `Café` on `GET
+  // /api/v1/search/` but NOT here. That is deliberate: #1406 scoped the change to
+  // the canonical endpoint, and this alias is frozen for backward compatibility.
+  // It is marked `deprecated` in the OpenAPI spec; callers should migrate to
+  // `GET /api/v1/search/?q=<term>`, which additionally returns `{ total, page }`
+  // and is the accent-insensitive one.
   app.get(
     '/search',
     {
@@ -4161,10 +5186,13 @@ export const assetsRouter: FastifyPluginAsync<AssetsRouterOptions> = async (fast
         summary: 'DEPRECATED — use GET /api/v1/search/',
         description:
           'Deprecated free-text alias. Use the canonical `GET /api/v1/search/?q=<term>` ' +
-          'endpoint instead, which serves the same free-text results plus tag, mimeType, ' +
-          'metadata, and TAMS filters with `total`/`page` pagination. This alias only ' +
-          'accepts `q` and returns `{ items }`; it is retained for backward compatibility ' +
-          'and will be removed in a future major version.',
+          'endpoint instead, which answers the same asset set for an all-ASCII query and ' +
+          'adds tag, mimeType, metadata, and TAMS filters with `total`/`page` pagination. ' +
+          'The two differ on accents: the canonical endpoint ignores them (`cafe` finds ' +
+          '`Café`, except for `å ä ö` — issue #1406), while this alias matches the stored ' +
+          'text literally and is case-insensitive only. This alias accepts just `q` and ' +
+          'returns `{ items }`; it is retained for backward compatibility and will be ' +
+          'removed in a future major version.',
         deprecated: true,
         querystring: z.object({
           q: z
@@ -4175,7 +5203,10 @@ export const assetsRouter: FastifyPluginAsync<AssetsRouterOptions> = async (fast
                 'title (the canonical `name` field, persisted at ' +
                 '`descriptive.title`) and description — regardless of whether ' +
                 'the client set the title through the ingest `title` field or ' +
-                'the legacy `name` alias (issue #347).'
+                'the legacy `name` alias (issue #347). Accents must be typed ' +
+                'as stored: this alias is NOT accent-insensitive, so `cafe` ' +
+                'does not match `Café` here. Use `GET /api/v1/search/?q=` for ' +
+                'accent-insensitive matching (issue #1406).'
             )
         }),
         response: { 200: z.object({ items: z.array(assetSchema) }) }
@@ -4191,7 +5222,7 @@ export const assetsRouter: FastifyPluginAsync<AssetsRouterOptions> = async (fast
       // (issue #1034): this alias has no status filter, so archived assets DO
       // come back through it, and the response schema is the same `assetSchema`
       // that advertises `retention` for them.
-      return { items: items.map(withRetentionWindow) };
+      return { items: items.map(assetRead) };
     }
   );
 
@@ -4310,7 +5341,12 @@ export const assetsRouter: FastifyPluginAsync<AssetsRouterOptions> = async (fast
         return reply.code(err.status as 400 | 404 | 409).send({ error: 'not_found' });
       }
       // Forward-compat paginated envelope even though v1 is single-match.
-      return reply.code(200).send({ items: [resolved], limit: MAX_LIMIT, offset: 0, total: 1 });
+      // Through the composed read seam (issue #1362) so a TAMS-resolved asset
+      // carries `tagInfo` like every other asset body; `retention` stays the
+      // documented no-op here (this route resolves `ready` assets only).
+      return reply
+        .code(200)
+        .send({ items: [assetRead(resolved)], limit: MAX_LIMIT, offset: 0, total: 1 });
     }
   );
 
@@ -4360,7 +5396,7 @@ export const assetsRouter: FastifyPluginAsync<AssetsRouterOptions> = async (fast
       if (!asset) {
         return reply.code(404).send({ error: 'not_found' });
       }
-      return reply.code(200).send(withRetentionWindow(asset));
+      return reply.code(200).send(assetRead(asset));
     }
   );
 
@@ -4419,7 +5455,7 @@ export const assetsRouter: FastifyPluginAsync<AssetsRouterOptions> = async (fast
       if (!updated) {
         return reply.code(404).send({ error: 'not_found' });
       }
-      return reply.code(200).send(withRetentionWindow(updated));
+      return reply.code(200).send(assetRead(updated));
     }
   );
 
@@ -4576,6 +5612,85 @@ export const assetsRouter: FastifyPluginAsync<AssetsRouterOptions> = async (fast
     }
   );
 
+  // Media ID resolver route (ADR-028 D8/§6.6, issue #1368). Resolves the short,
+  // human-quotable `<CODE>-<NUMBER>` identifier — the one a customer reads off a
+  // purchase order or over the phone — to AT MOST ONE asset.
+  //
+  // A DEDICATED route, NOT an overload of `/:id`, for a concrete reason
+  // (ADR-028 §6.6): `/:id` tells an id from a slug purely by character set
+  // (resolveAsset below), and a lower-cased Media ID (`a7kd-000001`) is a
+  // structurally VALID slug — `slugify` passes it through unchanged — so a
+  // `/:id` fallback would silently shadow either a Media ID or a
+  // caller-supplied slug of that shape. Registered BEFORE the `/:id` param
+  // route so the static `/by-media-id` segment is never shadowed by the param,
+  // exactly as `/by-tams-address` and `/by-external-id/:namespace/:id` above.
+  //
+  // CASE-INSENSITIVE input, canonical upper-case storage: the param is run
+  // through `normaliseMediaId` (data/media-id.ts) first, which strips
+  // whitespace, upper-cases, folds the Crockford homoglyphs `I`/`L`->`1` and
+  // `O`->`0` on the code half, accepts the value with OR without the hyphen
+  // (the code is fixed-width, so the split is unambiguous) and then validates
+  // against `MEDIA_ID_PATTERN`. So `a7kd-000001`, `A7KD-000001`, `A7kd-000001`
+  // and `a7kd000001` all resolve the same asset.
+  //
+  // WORKSPACE-SCOPED, with no cross-workspace leak: resolution goes through
+  // `AssetRepository.getByMediaId`, and one workspace is one CouchDB database
+  // here (ADR-003 structural isolation, per-workspace-repos.ts), so a Media ID
+  // minted in another workspace is not reachable from this request at all. The
+  // 404 below is therefore the SAME answer for "no such Media ID" and "someone
+  // else's Media ID" — existence is never leaked by the status code or body.
+  //
+  // Error -> status mapping:
+  //   - a value that is not a Media ID after normalisation -> 400
+  //     `invalid_media_id` (a malformed identifier is a caller mistake, not a
+  //     miss, and it never reaches the database).
+  //   - a well-formed Media ID no asset in THIS workspace carries -> 404
+  //     `not_found`, the same envelope `/by-external-id` returns.
+  app.get(
+    '/by-media-id/:mediaId',
+    {
+      schema: {
+        summary: 'Resolve an asset by its Media ID',
+        description:
+          'Resolve a single asset by its Media ID (ADR-028) — the short, ' +
+          'human-quotable permanent identifier `<CODE>-<NUMBER>`, a ' +
+          'four-character workspace code (Crockford base32, no I/L/O/U) plus a ' +
+          'per-workspace running number zero-padded to six digits and widening ' +
+          'past 999999, so do not assume a fixed total length. Matching is ' +
+          'CASE-INSENSITIVE and the hyphen is optional: `A7KD-000001`, ' +
+          '`a7kd-000001` and `a7kd000001` all resolve the same asset, and the ' +
+          'code half additionally folds the Crockford homoglyphs `I`/`L` to `1` ' +
+          'and `O` to `0`. The lookup is scoped to the caller’s workspace, so ' +
+          'a Media ID belonging to another workspace is indistinguishable from ' +
+          'an unknown one: both answer 404 `not_found`. A value that is not a ' +
+          'Media ID at all is rejected with 400 `invalid_media_id`.',
+        params: mediaIdParamsSchema,
+        response: { 200: assetSchema, 400: errorSchema, 404: errorSchema }
+      }
+    },
+    async (request, reply) => {
+      const canonical = normaliseMediaId(request.params.mediaId);
+      if (!canonical) {
+        return reply.code(400).send({
+          error: 'invalid_media_id',
+          message:
+            `"${request.params.mediaId}" is not a Media ID. The format is ` +
+            '<CODE>-<NUMBER>: four Crockford base32 characters (0-9, A-Z ' +
+            'excluding I, L, O, U) then at least six digits, e.g. A7KD-000001. ' +
+            'Case does not matter and the hyphen may be omitted.'
+        });
+      }
+      const asset = await repo.getByMediaId(canonical);
+      if (!asset) {
+        // Unknown in this workspace OR owned by another workspace — the same
+        // 404, deliberately: the repository is scoped to this workspace's
+        // database, so the route cannot tell the two apart and must not try.
+        return reply.code(404).send({ error: 'not_found' });
+      }
+      return reply.code(200).send(assetRead(asset));
+    }
+  );
+
   // Resolve a path `:id` that may be either the ULID id or the human-readable
   // slug (issue #132), scoped to the caller's workspace. A value shaped like a
   // ULID resolves by id; otherwise (or when the id lookup misses) it falls back
@@ -4618,7 +5733,7 @@ export const assetsRouter: FastifyPluginAsync<AssetsRouterOptions> = async (fast
           // `retention` (issue #1034) is attached here, not persisted: an
           // archived asset reports its earliest-possible purge time derived from
           // the live retention policy; any other asset is unchanged.
-          return reply.code(200).send(withRetentionWindow(state.asset));
+          return reply.code(200).send(assetRead(state.asset));
         }
         return reply.code(404).send({ error: 'not_found' });
       }
@@ -4626,7 +5741,7 @@ export const assetsRouter: FastifyPluginAsync<AssetsRouterOptions> = async (fast
       if (!asset) {
         return reply.code(404).send({ error: 'not_found' });
       }
-      return reply.code(200).send(withRetentionWindow(asset));
+      return reply.code(200).send(assetRead(asset));
     }
   );
 
@@ -4699,7 +5814,7 @@ export const assetsRouter: FastifyPluginAsync<AssetsRouterOptions> = async (fast
         // The chain deliberately includes `archived` members (lineage history),
         // so each one carries the same derived `retention` window GET /:id
         // reports (issue #1034); live members carry none.
-        versions: versions.map(withRetentionWindow)
+        versions: versions.map(assetRead)
       });
     }
   );
@@ -4737,6 +5852,17 @@ export const assetsRouter: FastifyPluginAsync<AssetsRouterOptions> = async (fast
 
       const ttl = deliveryUrlTtlSeconds();
       const expiresAt = new Date(Date.now() + ttl * 1000).toISOString();
+
+      // Protection signalling for a protected asset (ADR-008 §9, issue #1266).
+      // Resolved ONCE and spread into every PACKAGED-output response below, so
+      // the block travels with the manifests it describes. Deliberately NOT
+      // added to the source-object fallback further down: that path advertises
+      // the stored, UNENCRYPTED source object, and signalling key systems for
+      // clear bytes would make a player fail where it would otherwise play.
+      // `{}` when DRM is off or the asset is not protected, so `...drmBlock`
+      // adds no key at all (never `drm: null`, never `drm: {}`).
+      const drm = deliveryDrmFor(asset);
+      const drmBlock = drm ? { drm } : {};
 
       // Resolve the per-role storage backend metadata for this asset's stack
       // (issue #211/#213), carried on the resolved connections so no extra
@@ -4796,6 +5922,7 @@ export const assetsRouter: FastifyPluginAsync<AssetsRouterOptions> = async (fast
               ...(asset.manifestUrls.hls ? { hls: urls.hls } : {}),
               ...(asset.manifestUrls.dash ? { dash: urls.dash } : {})
             },
+            ...drmBlock,
             expiresAt
           });
         }
@@ -4815,6 +5942,7 @@ export const assetsRouter: FastifyPluginAsync<AssetsRouterOptions> = async (fast
             assetId: asset.id,
             status: 'ready',
             urls: { hls: rehost(asset.manifestUrls.hls), dash: rehost(asset.manifestUrls.dash) },
+            ...drmBlock,
             expiresAt
           });
         }
@@ -4848,9 +5976,10 @@ export const assetsRouter: FastifyPluginAsync<AssetsRouterOptions> = async (fast
           // unambiguous `not_configured` response (no playback URL) plus the
           // packaged-location metadata for deterministic client-side resolution.
           if (!isAbsoluteUrl(proxyBase)) {
-            return reply.code(200).send(
-              notConfiguredDelivery(asset, expiresAt, MISSING_API_ORIGIN)
-            );
+            return reply.code(200).send({
+              ...notConfiguredDelivery(asset, expiresAt, MISSING_API_ORIGIN),
+              ...drmBlock
+            });
           }
           const proxied = proxyManifestUrlsFor(asset.id, proxyBase);
           return reply.code(200).send({
@@ -4861,6 +5990,7 @@ export const assetsRouter: FastifyPluginAsync<AssetsRouterOptions> = async (fast
               hls: asset.manifestUrls.hls ? proxied.hls : undefined,
               dash: asset.manifestUrls.dash ? proxied.dash : undefined
             },
+            ...drmBlock,
             expiresAt
           });
         }
@@ -4899,14 +6029,16 @@ export const assetsRouter: FastifyPluginAsync<AssetsRouterOptions> = async (fast
           // resolution metadata, and the name of the setting that is missing
           // (issue #860) so the operator can fix it instead of debugging a 401.
           if (!hls && !dash) {
-            return reply
-              .code(200)
-              .send(notConfiguredDelivery(asset, expiresAt, MISSING_PUBLIC_ORIGIN));
+            return reply.code(200).send({
+              ...notConfiguredDelivery(asset, expiresAt, MISSING_PUBLIC_ORIGIN),
+              ...drmBlock
+            });
           }
           return reply.code(200).send({
             assetId: asset.id,
             status: 'ready',
             urls: { hls, dash },
+            ...drmBlock,
             expiresAt
           });
         } catch (err) {
@@ -4961,6 +6093,54 @@ export const assetsRouter: FastifyPluginAsync<AssetsRouterOptions> = async (fast
         error: 'no_delivery',
         message: 'asset has no packaged output or stored source object to deliver'
       });
+    }
+  );
+
+  // DRM state of one asset (ADR-008 §9 `GET /api/v1/assets/{id}/drm`, issue
+  // #1266). The full persisted `AssetDrm` block of §8 — the lifecycle view the
+  // delivery route deliberately does NOT carry (it signals only a `protected`
+  // package, see `deliveryDrmFor`), so a client that needs to know a protection
+  // is `pending` or why it `failed` reads it here.
+  //
+  // NO KEY MATERIAL (ADR-008 D4/§10, src/drm/key-provider.ts:107-109): the
+  // response is the persisted block, which has no `key` member, sent through
+  // the closed `assetDrmSchema`.
+  //   200 — the asset's DRM block
+  //   404 — unknown/foreign asset (existence is not leaked), or the asset has
+  //         no DRM record (it was never requested for protection)
+  //   501 — `not_configured`: DRM is off on this deployment (ADR-008 D9)
+  app.get(
+    '/:id/drm',
+    {
+      schema: {
+        params: z.object({ id: z.string() }),
+        response: {
+          200: assetDrmSchema,
+          404: errorSchema,
+          [DRM_NOT_CONFIGURED_STATUS]: errorSchema
+        }
+      }
+    },
+    async (request, reply) => {
+      // Flag gate FIRST and with NO I/O (`drmGateClosed`, src/drm/drm-config.ts):
+      // a flag-off deployment answers the uniform 501 every DRM route answers
+      // without reading the asset at all, so the kill switch is total rather
+      // than cosmetic.
+      if (drmGateClosed(reply)) return;
+      const asset = await repo.get(request.params.id);
+      if (!asset) {
+        return reply.code(404).send({ error: 'not_found' });
+      }
+      // No protection was ever requested for this asset, so there is no state
+      // to report. A 404 rather than an empty 200: "no DRM record" is not a DRM
+      // record with empty fields.
+      if (!asset.drm) {
+        return reply.code(404).send({
+          error: 'not_found',
+          message: 'asset has no DRM record'
+        });
+      }
+      return reply.code(200).send(asset.drm);
     }
   );
 
@@ -5576,14 +6756,14 @@ export const assetsRouter: FastifyPluginAsync<AssetsRouterOptions> = async (fast
       // the asset recovered to `ready`.
       const wedged = asset.status === 'processing' && asset.technicalMetadataError !== undefined;
       if (wedged) {
-        await runExtractionSync(asset.id, source.objectKey, asset.stackName);
+        await runExtractionSync(asset.id, source.objectKey, asset.stackName, request);
         const settled = await repo.get(asset.id);
         return reply.code(200).send({
           assetId: asset.id,
           status: settled?.status ?? asset.status
         });
       }
-      triggerExtraction(asset.id, source.objectKey, undefined, undefined, asset.stackName);
+      triggerExtraction(asset.id, source.objectKey, undefined, undefined, asset.stackName, request);
       return reply.code(202).send({ assetId: asset.id, status: 'extracting' });
     }
   );
@@ -6009,7 +7189,15 @@ export const assetsRouter: FastifyPluginAsync<AssetsRouterOptions> = async (fast
   //         (pipeline mode, issue #1059) `source_unreadable` — the source object
   //         is missing from the bucket the transcode step would read. The #1058
   //         stack-routing gate runs FIRST (is this the right stack at all?), then
-  //         the #1059 readiness gate (are the bytes actually there?).
+  //         the #1059 readiness gate (are the bytes actually there?),
+  //         (issue #1266) `drm_unsupported` — the deployment's packaging runner
+  //         cannot satisfy the `drm` request, OR `drm` was combined with
+  //         `encoreJobId`, whose direct enqueue cannot carry encryption
+  //         parameters and would otherwise produce CLEAR output
+  //   422 — (pipeline mode, issue #1280) `destination_unreachable` — the named
+  //         `destination` is registered at an object-storage endpoint this stack
+  //         cannot write job output to, so the job is refused rather than
+  //         relocated to a same-named bucket on this stack's own store
   //   501 — required service not configured on this deployment
   //   502 — Encore submission failed, or (pipeline mode, issue #1059)
   //         `source_verification_failed` — the object store could not be asked
@@ -6028,13 +7216,25 @@ export const assetsRouter: FastifyPluginAsync<AssetsRouterOptions> = async (fast
           // name of a registered output-role destination. Resolved server-side
           // to the SAME `destinationBucket` the relocation consumes. Mutually
           // exclusive with the inline `destinationBucket` override.
-          destination: z.string().min(1).max(256).optional()
+          destination: z.string().min(1).max(256).optional(),
+          // Optional DRM request (ADR-008 §9, issue #1266). Refused with
+          // `409 drm_unsupported` when the packaging runner cannot encrypt, and
+          // with `501 not_configured` while `DRM_ENABLED` is off — see
+          // `drmRequestRefused`. Also refused `409 drm_unsupported` when
+          // combined with `encoreJobId`: that enqueue path cannot carry
+          // encryption parameters (`DRM_DIRECT_ENQUEUE_UNSUPPORTED_REFUSAL`).
+          // Omitted => the clear path, unchanged.
+          drm: drmRequestSchema.optional()
         }),
         response: {
           202: z.object({ ok: z.literal(true), jobId: z.string().optional(), pipelineMode: z.boolean().optional() }),
           400: z.object({ error: z.string(), message: z.string() }),
           404: z.object({ error: z.string() }),
           409: z.object({ error: z.string(), message: z.string() }),
+          // Issue #1280: the named destination is registered at an endpoint this
+          // stack cannot write job output to. Same envelope every other 422 on
+          // this router uses.
+          422: z.object({ error: z.string(), message: z.string() }),
           501: z.object({ error: z.string(), message: z.string() }),
           502: z.object({ error: z.string(), message: z.string() })
         }
@@ -6049,7 +7249,42 @@ export const assetsRouter: FastifyPluginAsync<AssetsRouterOptions> = async (fast
         return reply.code(404).send({ error: 'not_found' });
       }
 
+      // Optional DRM request (issue #1266). Gated here — after the 404, so
+      // existence is still not leaked, and before either packaging mode below,
+      // so a request that cannot be honoured never enqueues a job or creates an
+      // execution that would quietly produce CLEAR output under a protected
+      // request. Applies to BOTH modes: the capability answer and the
+      // `DRM_ENABLED` flag are properties of the deployment, not of the mode.
+      if (await drmRequestRefused(request.body.drm, reply)) return reply;
+
       const { encoreJobId } = request.body;
+
+      // ...but passing that gate is NOT sufficient on the direct `encoreJobId`
+      // path, which is refused outright for a `drm` request. The gate above only
+      // establishes that the RUNNER could encrypt; this path cannot hand it the
+      // parameters to do so. `PackagingTrigger.triggerPackaging(assetId,
+      // encoreJobUrl)` (src/pipeline/packaging.ts) enqueues the fixed
+      // `PackagingJob = { jobId, url }` envelope with no `encryption` member,
+      // and unlike pipeline mode there is no execution record to persist
+      // `request.body.drm` on and no `asset.drm` written — so an accepted
+      // request would return `202 { ok: true }` for protection that is never
+      // applied and nowhere recorded (`GET /:id/drm` would still 404). That is
+      // the false protection claim `correlatesWithRun` already guards the
+      // callbacks against, precisely because `triggerPackaging` is CLEAR.
+      // Refused the same way `clearPackagingRunner.enqueue` refuses to run an
+      // encrypted job clear (src/pipeline/packaging.ts), with the same
+      // `409 drm_unsupported` class the capability refusals use. Runs BEFORE the
+      // job lookup / instance resolution, so a refused request does no I/O.
+      if (request.body.drm && encoreJobId !== undefined) {
+        request.log.warn(
+          { assetId: asset.id, reason: 'drm-on-direct-enqueue' },
+          'refusing a DRM-requesting package: the direct encoreJobId enqueue cannot carry encryption parameters, so accepting it would publish clear output under a protected request (issue #1266)'
+        );
+        return reply.code(DRM_DIRECT_ENQUEUE_UNSUPPORTED_REFUSAL.status).send({
+          error: DRM_DIRECT_ENQUEUE_UNSUPPORTED_REFUSAL.error,
+          message: DRM_DIRECT_ENQUEUE_UNSUPPORTED_REFUSAL.message
+        });
+      }
 
       // Pipeline mode: auto-transcode then package. Tracked as a first-class
       // PipelineExecution (abr-vod = [transcode, package]) rather than ad-hoc
@@ -6068,7 +7303,10 @@ export const assetsRouter: FastifyPluginAsync<AssetsRouterOptions> = async (fast
           {
             destination: request.body.destination,
             destinationBucket: request.body.destinationBucket,
-            assetId: asset.id
+            assetId: asset.id,
+            // Issue #1280: refuse a destination registered at an endpoint this
+            // stack cannot write job output to, before the pipeline starts.
+            stackStorageEndpoint: stackStorageEndpointFor(request)
           },
           reply
         );
@@ -6079,7 +7317,8 @@ export const assetsRouter: FastifyPluginAsync<AssetsRouterOptions> = async (fast
           request,
           reply,
           undefined,
-          resolvedDestination.destinationBucket
+          resolvedDestination.destinationBucket,
+          request.body.drm
         );
         if (!started) return reply; // startPipelineExecution already sent the error
         return reply.code(202).send({ ok: true, jobId: started.steps.find((s) => s.name === 'transcode')?.jobId, pipelineMode: true });
@@ -6176,7 +7415,13 @@ export const assetsRouter: FastifyPluginAsync<AssetsRouterOptions> = async (fast
           // coordinates at job time (credentials stay in OSC secrets). Mutually
           // exclusive with `destination` and the inline `destinationBucket`
           // override (all name an output destination).
-          externalBackend: z.string().trim().min(1).max(256).optional()
+          externalBackend: z.string().trim().min(1).max(256).optional(),
+          // Optional per-execution DRM request (ADR-008 §9, issue #1266),
+          // persisted on the execution record exactly like `destinationBucket`.
+          // Refused with `409 drm_unsupported` when the packaging runner cannot
+          // encrypt and with `501 not_configured` while `DRM_ENABLED` is off
+          // (`drmRequestRefused`). Omitted => the clear path, unchanged.
+          drm: drmRequestSchema.optional()
         }),
         response: {
           202: pipelineExecutionSchema,
@@ -6197,6 +7442,11 @@ export const assetsRouter: FastifyPluginAsync<AssetsRouterOptions> = async (fast
       if (!asset) {
         return reply.code(404).send({ error: 'not_found' });
       }
+      // Optional per-execution DRM request (issue #1266). Gated before the
+      // destination resolution and before the execution record is created, so a
+      // request the runner cannot satisfy never leaves a running execution
+      // behind — the same placement the #1058/#1059 pre-flight gates use.
+      if (await drmRequestRefused(request.body.drm, reply)) return reply;
       // Resolve the requested output destination (at most one of the named
       // export-destination reference #573, the external-backend reference #549,
       // or the inline override) into the single `destinationBucket` string the
@@ -6209,7 +7459,10 @@ export const assetsRouter: FastifyPluginAsync<AssetsRouterOptions> = async (fast
           destination: request.body.destination,
           externalBackend: request.body.externalBackend,
           destinationBucket: request.body.destinationBucket,
-          assetId: asset.id
+          assetId: asset.id,
+          // Issue #1280: refuse a destination/backend registered at an endpoint
+          // this stack cannot write job output to, before the execution starts.
+          stackStorageEndpoint: stackStorageEndpointFor(request)
         },
         reply
       );
@@ -6223,7 +7476,8 @@ export const assetsRouter: FastifyPluginAsync<AssetsRouterOptions> = async (fast
           profile: request.body.profile,
           profileParams: request.body.profileParams
         },
-        resolvedDestination.destinationBucket
+        resolvedDestination.destinationBucket,
+        request.body.drm
       );
       if (!started) return reply; // error already sent
       return reply.code(202).send(started);
@@ -6501,7 +7755,8 @@ export const assetsRouter: FastifyPluginAsync<AssetsRouterOptions> = async (fast
             ...opts.rewrapDeps
           }
         );
-        return reply.code(201).send(child);
+        // Same composed read seam as every other asset body (issue #1362).
+        return reply.code(201).send(assetRead(child));
       } catch (err) {
         // Same split as the clip route (issue #786, applied to export in #944):
         // the ffmpeg log is what makes an export failure diagnosable, but it is
@@ -6837,7 +8092,8 @@ export const assetsRouter: FastifyPluginAsync<AssetsRouterOptions> = async (fast
             ...opts.clipDeps
           }
         );
-        return reply.code(201).send(child);
+        // Same composed read seam as every other asset body (issue #1362).
+        return reply.code(201).send(assetRead(child));
       } catch (err) {
         // The ffmpeg log is what makes a clip failure diagnosable (issue #786),
         // but it is output from a service we do not control and can carry
@@ -6901,14 +8157,24 @@ export const assetsRouter: FastifyPluginAsync<AssetsRouterOptions> = async (fast
   // also the fallback the ops UI drops back to when a deployment cannot presign
   // (public/thumbnail-url.js, issue #801). Coverage:
   // test/thumbnail-unauthenticated-fetch.test.ts.
-  //   200 — image/jpeg stream
+  //   200 — image/jpeg stream (X-Thumbnail-Size names the rendition served)
+  //   400 — unrecognised `?size` value
   //   404 — unknown asset or out-of-range index
   //   501 — storage not configured
   app.get(
     '/:id/thumbnails/:index',
     {
-      
-      schema: { params: z.object({ id: z.string(), index: z.string() }) }
+
+      schema: {
+        params: z.object({ id: z.string(), index: z.string() }),
+        // Same `?size` selector as the URL-issuing sibling below (issue #1304).
+        // Added here for consistency: the two routes serve the same object by
+        // the same index, so a caller that can ask the signer for a small
+        // rendition can ask the proxy for it too, and server-to-server callers
+        // (the only users of this route) benefit from the same bandwidth saving.
+        // Omitting the parameter serves the full frame exactly as before.
+        querystring: thumbnailSizeQuerySchema
+      }
     },
     async (request, reply) => {
       if (!storageFor) return reply.code(501).send({ error: 'not_configured' });
@@ -6919,11 +8185,17 @@ export const assetsRouter: FastifyPluginAsync<AssetsRouterOptions> = async (fast
       if (isNaN(idx) || idx < 0 || idx >= keys.length) {
         return reply.code(404).send({ error: 'not_found' });
       }
+      // A size that was never recorded falls back to the full frame (#1304) —
+      // the index resolved, so this is a 200 with a bigger image, never a 404.
+      const resolved = resolveThumbnailSizeKey(asset, keys[idx], request.query.size);
       const storage = storageFor();
-      const stream = await storage.getObject(keys[idx]);
+      const stream = await storage.getObject(resolved.objectKey);
       return reply
         .header('Content-Type', 'image/jpeg')
         .header('Cache-Control', 'public, max-age=86400')
+        // Which rendition the bytes actually are, since the body cannot say so.
+        // Lets a caller detect the fallback without a second request.
+        .header('X-Thumbnail-Size', resolved.size)
         .send(stream);
     }
   );
@@ -6947,7 +8219,8 @@ export const assetsRouter: FastifyPluginAsync<AssetsRouterOptions> = async (fast
   // signed, scoped to one object and expires after THUMBNAIL_URL_TTL_SECONDS
   // (default 5 minutes). The bucket itself stays private — an unsigned or
   // expired request to the same object is refused by object storage.
-  //   200 — { url, expiresAt, ... }
+  //   200 — { url, expiresAt, size, ... }
+  //   400 — unrecognised `?size` value
   //   404 — unknown/foreign asset or out-of-range index (existence not leaked)
   //   501 — object storage is not configured on this deployment
   //   502 — object storage failed to sign the URL
@@ -6956,6 +8229,10 @@ export const assetsRouter: FastifyPluginAsync<AssetsRouterOptions> = async (fast
     {
       schema: {
         params: z.object({ id: z.string(), index: z.string() }),
+        // Optional size selector (issue #1304); default `full` = pre-#1304
+        // behaviour. An unrecognised value is refused at the boundary with the
+        // router's standard validation 400 before the handler runs.
+        querystring: thumbnailSizeQuerySchema,
         response: {
           200: thumbnailUrlSchema,
           404: errorSchema,
@@ -6977,10 +8254,15 @@ export const assetsRouter: FastifyPluginAsync<AssetsRouterOptions> = async (fast
       }
       const keys = asset.thumbnails ?? [];
       const idx = Number.parseInt(request.params.index, 10);
-      const objectKey = Number.isNaN(idx) ? undefined : keys[idx];
-      if (idx < 0 || objectKey === undefined) {
+      const fullObjectKey = Number.isNaN(idx) ? undefined : keys[idx];
+      if (idx < 0 || fullObjectKey === undefined) {
         return reply.code(404).send({ error: 'not_found' });
       }
+      // Size resolution happens AFTER the index check and can never turn a
+      // resolvable index into a 404 (issue #1304): a size that was not recorded
+      // for this frame degrades to the full-size key and still answers 200.
+      const resolved = resolveThumbnailSizeKey(asset, fullObjectKey, request.query.size);
+      const objectKey = resolved.objectKey;
 
       const ttl = thumbnailUrlTtlSeconds();
       // Signing can still reach the store (region lookup) and fails on bad
@@ -7009,7 +8291,8 @@ export const assetsRouter: FastifyPluginAsync<AssetsRouterOptions> = async (fast
         objectKey,
         url,
         expiresAt,
-        expiresInSeconds: ttl
+        expiresInSeconds: ttl,
+        size: resolved.size
       });
     }
   );
@@ -7058,7 +8341,7 @@ export const assetsRouter: FastifyPluginAsync<AssetsRouterOptions> = async (fast
         },
         request.log
       );
-      return reply.code(200).send(withRetentionWindow(updated));
+      return reply.code(200).send(assetRead(updated));
     }
   );
 
@@ -7256,9 +8539,18 @@ export const assetsRouter: FastifyPluginAsync<AssetsRouterOptions> = async (fast
   app.post(
     '/:id/tags',
     {
-      
+
       schema: {
+        description:
+          'Attach one or more tags to the asset. Existing tags are kept and the ' +
+          'resulting list is deduplicated (first-seen order), so the call is ' +
+          'idempotent. Every tag that is NEW on the asset records who attached it ' +
+          'and when; a tag that is already present keeps the provenance it has. ' +
+          'The actor is the end-user id forwarded in `X-User-Id` by a trusted ' +
+          'fronting service, or otherwise the authenticated deployment principal. ' +
+          'Read the result back as `tagInfo` on any asset read.',
         params: z.object({ id: z.string() }),
+        headers: tagWriteHeadersSchema,
         body: z.object({ tags: z.array(tagSchema).min(1).max(128) }),
         response: { 200: assetSchema, 404: errorSchema }
       }
@@ -7269,11 +8561,19 @@ export const assetsRouter: FastifyPluginAsync<AssetsRouterOptions> = async (fast
         return reply.code(404).send({ error: 'not_found' });
       }
       const merged = normalizeTags([...(asset.tags ?? []), ...request.body.tags]);
-      const updated = await repo.update(request.params.id, { tags: merged });
+      // Per-tag provenance (issue #1360, acting principal since #1362): tags that
+      // are new on this asset record the acting principal — the forwarded
+      // `X-User-Id` end user when a trusted service caller asserted one, else the
+      // authenticated principal — and the write time; a tag that is already
+      // present keeps the provenance it has, so a repeat POST stays idempotent.
+      const updated = await repo.update(request.params.id, {
+        tags: merged,
+        tagsAddedBy: tagActorFrom(request)
+      });
       if (!updated) {
         return reply.code(404).send({ error: 'not_found' });
       }
-      return reply.code(200).send(withRetentionWindow(updated));
+      return reply.code(200).send(assetRead(updated));
     }
   );
 
@@ -7295,13 +8595,17 @@ export const assetsRouter: FastifyPluginAsync<AssetsRouterOptions> = async (fast
         return reply.code(404).send({ error: 'not_found' });
       }
       const remaining = (asset.tags ?? []).filter((t) => t !== request.params.tag);
+      // Per-tag provenance (issue #1360): the repository recomputes the map from
+      // the surviving tags, so the removed tag's provenance goes with it and
+      // every survivor keeps its own. No actor is passed — a removal can never
+      // introduce a tag, so there is nothing for `addedBy` to describe.
       const updated = await repo.update(request.params.id, {
         tags: remaining
       });
       if (!updated) {
         return reply.code(404).send({ error: 'not_found' });
       }
-      return reply.code(200).send(withRetentionWindow(updated));
+      return reply.code(200).send(assetRead(updated));
     }
   );
 
@@ -7363,15 +8667,37 @@ export const assetsRouter: FastifyPluginAsync<AssetsRouterOptions> = async (fast
       if (!updated) {
         return reply.code(404).send({ error: 'not_found' });
       }
-      return reply.code(200).send(withRetentionWindow(updated));
+      return reply.code(200).send(assetRead(updated));
     }
   );
 
   app.patch(
     '/:id',
     {
-
       schema: {
+        summary: 'Update an asset',
+        // Published PATCH semantics for the immutable creator (issue #1371). The
+        // behaviour itself is unchanged (#1369): `updateSchema` has no
+        // `createdBy` member, `UpdateAssetInput` has nowhere for one to land,
+        // and both repository tiers re-assert the stored value on every patch
+        // (`next.createdBy = existing.createdBy`, src/data/asset-repo.ts). What
+        // was missing was saying so on the endpoint a caller actually reads
+        // before attempting it.
+        description:
+          'Partially update an asset. At least one updatable field is ' +
+          'required; `metadata` is SHALLOW-MERGED into the existing metadata ' +
+          '(use `PUT /api/v1/assets/{id}/metadata` to replace it wholesale) and ' +
+          '`tags` REPLACES the tag list wholesale. ' +
+          'CREATOR (`createdBy`, issue #1369): immutable and NOT updatable ' +
+          'here. It is not a member of this request body, so a `createdBy` sent ' +
+          'anyway is IGNORED — silently stripped, never a 4xx — and the asset ' +
+          'keeps the creator recorded when it was created: the response carries ' +
+          'the unchanged value, and a caller cannot reassign authorship or ' +
+          'become the creator by patching. The same holds for the other ' +
+          'system-owned fields absent from this body (`mediaId`, `createdAt`). ' +
+          '`createdBy` is therefore always the CREATOR and never the last ' +
+          'writer, which is what makes `GET /api/v1/search/?createdBy=` a ' +
+          'stable answer to "what did this person create?".',
         params: z.object({ id: z.string() }),
         body: updateSchema,
         response: { 200: assetSchema, 404: errorSchema, 422: errorSchema }
@@ -7386,7 +8712,18 @@ export const assetsRouter: FastifyPluginAsync<AssetsRouterOptions> = async (fast
         request.body.status !== undefined
           ? (await repo.get(request.params.id))?.status
           : undefined;
-      const updated = await repo.update(request.params.id, request.body);
+      // Per-tag provenance (issue #1360). A PATCH that carries `tags` REPLACES
+      // the list wholesale, so the acting principal is attached for the tags
+      // the replacement introduces; survivors keep their existing provenance and
+      // dropped tags lose theirs (applyTagProvenance, src/data/asset-repo.ts).
+      // The field is added ONLY when `tags` is present, so a PATCH that does not
+      // touch tags is byte-identical to before.
+      const updated = await repo.update(
+        request.params.id,
+        request.body.tags !== undefined
+          ? { ...request.body, tagsAddedBy: tagActorFrom(request) }
+          : request.body
+      );
       if (!updated) {
         return reply.code(404).send({ error: 'not_found' });
       }
@@ -7410,7 +8747,7 @@ export const assetsRouter: FastifyPluginAsync<AssetsRouterOptions> = async (fast
           request.log
         );
       }
-      return reply.code(200).send(withRetentionWindow(updated));
+      return reply.code(200).send(assetRead(updated));
     }
   );
 
@@ -7804,7 +9141,7 @@ export const assetsRouter: FastifyPluginAsync<AssetsRouterOptions> = async (fast
       if (!updated) {
         return reply.code(404).send({ error: 'not_found' });
       }
-      return reply.code(200).send(withRetentionWindow(updated));
+      return reply.code(200).send(assetRead(updated));
     }
   );
 
@@ -7826,7 +9163,7 @@ export const assetsRouter: FastifyPluginAsync<AssetsRouterOptions> = async (fast
       if (!updated) {
         return reply.code(404).send({ error: 'not_found' });
       }
-      return reply.code(200).send(withRetentionWindow(updated));
+      return reply.code(200).send(assetRead(updated));
     }
   );
 
@@ -7897,7 +9234,194 @@ export const assetsRouter: FastifyPluginAsync<AssetsRouterOptions> = async (fast
         },
         request.log
       );
-      return reply.code(200).send(withRetentionWindow(restored));
+      return reply.code(200).send(assetRead(restored));
+    }
+  );
+
+  // ---------------------------------------------------------------------
+  // WAVEFORM READ ROUTES (issue #1388)
+  //
+  // The generator (#1387) stores ONE index object per asset at
+  // `waveform/<assetId>/index.json` (waveformIndexObjectKey,
+  // osc-waveform.ts:522-529) plus one payload per (stream, tier) at
+  // `waveform/<assetId>/stream-<i>/f<tier>.json` — and waveform.ts states the
+  // reader contract explicitly: "A reader lists/fetches the index for an asset
+  // and follows `tiers[].objectKey`". These routes do exactly that and nothing
+  // else: no key is rebuilt from the tier number, so a generator that changes
+  // its layout cannot strand a reader on a stale guess.
+  //
+  // Auth and tenant scoping are the router's, not new code: `authGate` (401
+  // presence gate — tenant isolation is structural, one stack per instance, per
+  // ADR-018 decision 3 / src/auth/middleware.ts:1-13) and
+  // `resourceAuthorizationPreHandler('asset')` (403) are plugin-scoped
+  // preHandlers on EVERY route here, an id this stack's repository does not
+  // hold is a 404 that leaks no existence, and `storageFor()` hands back
+  // the handle for the stack THIS request resolved (the per-request factory
+  // warmed by the onRequest hook, issue #1058) — so an index key is always read
+  // out of the caller's own stack bucket. Note WorkspaceStorage.scopedKey
+  // (src/data/storage.ts:125-131) normalises and refuses `..`; it adds no
+  // prefix, the bucket IS the boundary.
+
+  // Read the whole stored index for an asset, or `undefined` when there is none.
+  //
+  // ABSENT IS NOT AN ERROR. The object is missing whenever the step never ran
+  // (flag off, no probed audio, asset predates #1387) or every stream failed —
+  // all of which the index route answers with an empty index.
+  //
+  // A corrupt or oversized index object is treated the same way as an absent
+  // one, deliberately: this is a derived, regenerable artefact (a re-probe
+  // rewrites it), and failing a read with a 500 would tell a client to retry
+  // something no retry can fix. The parse failure is logged so an operator can
+  // still see it.
+  async function readWaveformIndex(
+    assetId: string,
+    storage: WorkspaceStorage,
+    log: { warn: (...a: never[]) => void } | import('fastify').FastifyBaseLogger
+  ): Promise<WaveformIndex | undefined> {
+    let indexKey: string;
+    try {
+      // Throws WaveformKeyError for an id that is not usable as a key segment
+      // (assertKeySafeAssetId, osc-waveform.ts:498-507). Repository ids are
+      // ULIDs so this is unreachable in practice; if it ever is reached, no
+      // index can exist for that id, which is the empty-index answer.
+      indexKey = waveformIndexObjectKey(assetId);
+    } catch (err) {
+      if (err instanceof WaveformKeyError) return undefined;
+      throw err;
+    }
+    try {
+      const raw = await readObjectBytes(storage, indexKey, WAVEFORM_MAX_INDEX_BYTES);
+      if (!raw) return undefined;
+      return JSON.parse(new TextDecoder().decode(raw)) as WaveformIndex;
+    } catch (err) {
+      (log as import('fastify').FastifyBaseLogger).warn(
+        { err, assetId, indexKey },
+        'waveform index unreadable; answering with an empty index'
+      );
+      return undefined;
+    }
+  }
+
+  // GET /api/v1/assets/:id/waveform — the index.
+  //   200 — { assetId, streams: [...] }; `streams: []` for an asset with no
+  //         audio, with the step disabled, or probed before the step existed
+  //   404 — unknown or foreign asset (existence is not leaked)
+  //   501 — object storage is not configured on this deployment
+  app.get(
+    '/:id/waveform',
+    {
+      schema: {
+        params: z.object({ id: z.string() }),
+        response: { 200: waveformIndexSchema, 404: errorSchema, 501: errorSchema }
+      }
+    },
+    async (request, reply) => {
+      const asset = await repo.get(request.params.id);
+      if (!asset) return reply.code(404).send({ error: 'not_found' });
+      // Unlike the empty index, "no object store at all" is NOT an empty index:
+      // the deployment cannot answer the question, which is the same 501 the
+      // other object-reading routes on this router return.
+      if (!storageFor) {
+        return reply
+          .code(501)
+          .send({ error: 'not_configured', message: 'object storage is not configured' });
+      }
+      const index = await readWaveformIndex(asset.id, storageFor(), request.log);
+      const streams = (index?.streams ?? []).map((stream) => ({
+        index: stream.index,
+        codec: stream.codec,
+        channels: stream.channels,
+        sampleRateHz: stream.sampleRateHz,
+        ...(stream.channelLayout !== undefined ? { channelLayout: stream.channelLayout } : {}),
+        frameRational: stream.frameRational,
+        analysisRateHz: stream.analysisRateHz,
+        samplesPerFrame: stream.samplesPerFrame,
+        generatedAt: stream.generatedAt,
+        tiers: (stream.tiers ?? []).map((tier) => ({
+          tier: tier.tier,
+          bucketCount: tier.bucketCount,
+          url: `/api/v1/assets/${asset.id}/waveform/${stream.index}/${tier.tier}`
+        }))
+      }));
+      return reply.code(200).send({ assetId: asset.id, streams });
+    }
+  );
+
+  // GET /api/v1/assets/:id/waveform/:stream/:tier — one payload, as bytes.
+  //
+  // Proxied through the API with the deployment's storage credentials, like
+  // `/:id/thumbnails/:index`: the bucket stays private and the caller is already
+  // holding a bearer token for this router.
+  //
+  // Served as `application/octet-stream` (issue #1388's call). The bytes are the
+  // payload object exactly as the generator wrote it (WaveformPayload,
+  // osc-waveform.ts:361-375) — this route never re-encodes or re-shapes them.
+  //   200 — the payload bytes
+  //   404 — unknown/foreign asset, no index, unknown stream, unknown tier, or
+  //         an index entry whose object is gone
+  //   501 — object storage is not configured on this deployment
+  app.get(
+    '/:id/waveform/:stream/:tier',
+    {
+      schema: {
+        // No `response` map, exactly like `/:id/thumbnails/:index`: the 200 body
+        // is a byte stream, and declaring a response schema would put the zod
+        // serializer in front of a Readable.
+        params: z.object({ id: z.string(), stream: z.string(), tier: z.string() })
+      }
+    },
+    async (request, reply) => {
+      const asset = await repo.get(request.params.id);
+      if (!asset) return reply.code(404).send({ error: 'not_found' });
+      if (!storageFor) {
+        return reply
+          .code(501)
+          .send({ error: 'not_configured', message: 'object storage is not configured' });
+      }
+
+      // Both path segments are plain integers. A non-numeric or unknown value is
+      // a 404 (not a 400): the only thing the caller can conclude is that no
+      // such payload exists, which is exactly what an out-of-range thumbnail
+      // index answers too.
+      const streamIndex = Number(request.params.stream);
+      const tierValue = Number(request.params.tier);
+      if (!Number.isInteger(streamIndex) || !Number.isInteger(tierValue)) {
+        return reply.code(404).send({ error: 'not_found' });
+      }
+      if (!(WAVEFORM_TIERS as readonly number[]).includes(tierValue)) {
+        return reply.code(404).send({ error: 'not_found' });
+      }
+
+      const storage = storageFor();
+      const index = await readWaveformIndex(asset.id, storage, request.log);
+      const stream = index?.streams?.find((s) => s.index === streamIndex);
+      if (!stream) return reply.code(404).send({ error: 'not_found' });
+      const tier = stream.tiers?.find((t) => t.tier === (tierValue as WaveformTier));
+      if (!tier) return reply.code(404).send({ error: 'not_found' });
+
+      // The index names the key; confirm the object is actually there before
+      // streaming. statObject resolves undefined for a missing key
+      // (src/data/storage.ts:146-156), so an index left pointing at a deleted
+      // payload is a 404 rather than a 500 from getObject.
+      const stat = await storage.statObject(tier.objectKey);
+      if (!stat) {
+        request.log.warn(
+          { assetId: asset.id, streamIndex, tier: tier.tier, objectKey: tier.objectKey },
+          'waveform index names a payload object that is missing'
+        );
+        return reply.code(404).send({ error: 'not_found' });
+      }
+
+      const body = await storage.getObject(tier.objectKey);
+      return reply
+        .header('Content-Type', 'application/octet-stream')
+        .header('Content-Length', String(stat.size))
+        // Deterministic per (asset, stream, tier) and only rewritten by a
+        // re-probe, so a short private cache is safe and the etag lets a client
+        // revalidate rather than re-download.
+        .header('ETag', stat.etag)
+        .header('Cache-Control', 'private, max-age=300')
+        .send(body);
     }
   );
 };

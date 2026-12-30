@@ -15,6 +15,18 @@
 import { ulid } from 'ulid';
 import { withinCreatedRange } from './created-range.js';
 import { currentDocumentStackName } from '../services/request-stack-context.js';
+import { InMemoryMediaIdMinter, normaliseMediaId } from './media-id.js';
+// Shared DRM vocabulary (ADR-008 §5.1/§8), in its own module so the asset model
+// and the per-execution request (pipeline-repo.ts) import the same enums
+// without importing each other.
+import type {
+  DrmErrorCode,
+  DrmStatus,
+  DrmSystemId,
+  ProtectionScheme,
+  TrackTypeGroup
+} from '../types/drm.js';
+import { PRESERVED_DRM } from '../types/drm.js';
 
 // ---------------------------------------------------------------------------
 // Asset model + lifecycle
@@ -442,11 +454,95 @@ export type PackagedOutput = {
   masterDashKey?: string;
 };
 
+// DRM protection state of the asset's packaged output (ADR-008 §8, issue
+// #1259). Pipeline-derived like `packagedOutput` / `packagingError`, so it is
+// persisted under the ADR-005 `structural` namespace (`structural.drm`, see
+// asset-document.ts) and surfaced FLAT here — the packagedOutput precedent,
+// stated as ADR-008 decision D7.
+//
+// Field-for-field the ADR-008 §8 shape:
+//   - status:         protection lifecycle (`pending` while keys/packaging are
+//                     in flight, `protected` once the encrypted package landed,
+//                     `failed` on a recoverable failure, `unsupported` when the
+//                     packaging runner cannot encrypt at all — D8).
+//   - providerId:     the operator-chosen key-provider config id (e.g.
+//                     `primary`). v1 allows ONE provider per stack; the field
+//                     exists so per-asset provider selection stays additive
+//                     (ADR-008 §5.2).
+//   - scheme:         the common-encryption scheme the package was built with.
+//   - systems:        the DRM systems the package is signalled for, each given
+//                     as its registered common-encryption system id (the CPIX
+//                     `DRMSystem@systemId` UUID — see `DrmSystemId`,
+//                     src/types/drm.ts). Never a product name (rule 1/§5.3).
+//   - keyIds:         IDENTIFIERS ONLY, one entry per track type group. ADR-008
+//                     D4: content keys are never persisted, never logged and
+//                     never returned by any API, so this type carries no `key`
+//                     member and no raw bytes anywhere.
+//   - licenceUrls:    licence service URL per system id, when the provider
+//                     supplied one. Licence requests never pass through this
+//                     API — the player talks to the provider directly (§9 N4).
+//   - certificateUrl: application certificate URL, where the system needs one.
+//   - requestedAt:    when protection was first requested for this asset.
+//   - protectedAt:    when the encrypted package landed; absent until then.
+//   - error:          human-readable, already redacted/truncated — provider
+//                     error bodies are never echoed verbatim (§10).
+//   - errorCode:      machine-readable companion to `error`, absent for a
+//                     failure we cannot classify (the `StepExecution.errorDetail`
+//                     convention, pipeline-repo.ts).
+//
+// DRM never changes `Asset.status` (ADR-008 §8): an asset whose DRM step failed
+// is still `ready` with `drm.status = 'failed'`, exactly as for `packagingError`.
+export type AssetDrm = {
+  status: DrmStatus;
+  providerId: string;
+  scheme: ProtectionScheme;
+  systems: DrmSystemId[];
+  // Key identifiers per track type group — no key material (ADR-008 D4).
+  keyIds: { trackGroup: TrackTypeGroup; keyId: string }[];
+  // Keyed by system id. A PARTIAL set by nature: a provider may return a
+  // licence URL for only some of the requested systems, and the key space is
+  // the open registry of system ids rather than a closed enum, so absence of a
+  // key is simply "none supplied for that system".
+  licenceUrls?: Record<DrmSystemId, string>;
+  certificateUrl?: string;
+  requestedAt: string;
+  protectedAt?: string;
+  error?: string;
+  errorCode?: DrmErrorCode;
+  // The `package` Job id (issue #976) this protection run was ENQUEUED under —
+  // the run that carried `EncryptionParams` to the packager. Written at
+  // `enqueuePackagingStep` STEP 4 (src/pipeline/packaging.ts) and read by the
+  // callback settlement to prove the completing package run is the ENCRYPTED
+  // one: without it, a clear re-package of an asset left `pending` by an
+  // earlier protected run would settle `status: 'protected'` for unencrypted
+  // output (issue #1265 review). NOT a new correlation id (ADR-008 §12 closing
+  // note): it is the existing package Job id, recorded here so the two ends of
+  // one run can be matched. Absent on a deployment with no job repository
+  // wired, where no run identity exists on either end.
+  packageJobId?: string;
+};
+
 // One ABR rendition produced by a transcode job (issue #8, redesigned #79).
 // Renditions are EMBEDDED variants of a single asset, not separate child
 // assets. An asset represents a piece of content; all of its transcoded
 // variants live on the one asset record so a client discovers them in a single
 // read. Each entry is self-contained (no child asset id).
+// A scaled variant of one of the asset's thumbnails (issue #1303). Produced
+// only when the extraction pipeline runs with `THUMBNAIL_MULTI_SIZE=true`;
+// absent on every asset extracted before that flag existed or with it off.
+// `fullObjectKey` is the `thumbnails[]` entry this variant was derived from, so
+// the meaning of a thumbnail INDEX is unchanged — the sizes hang off the
+// full-size key rather than renumbering anything. Only variants whose object was
+// confirmed in storage are ever recorded (see src/pipeline/thumbnail.ts).
+export type ThumbnailSize = {
+  fullObjectKey: string;
+  variant: 'small' | 'medium';
+  // Target width in pixels (the height follows the source aspect ratio).
+  width: number;
+  // MinIO object key (workspace-local) of the scaled JPEG.
+  objectKey: string;
+};
+
 export type Rendition = {
   // ULID — stable identifier for this variant.
   id: string;
@@ -604,6 +700,56 @@ export type Asset = {
   // resolve the REAL, job-nested manifest objects instead of a derived flat path.
   // Optional/additive: absent on assets packaged before #502 (lazy-resolved).
   packagedOutput?: PackagedOutput;
+  // The asset's packaged output no longer describes its current renditions
+  // (issue #1290). Set by the transcode completion handler when an encode
+  // succeeds on an asset that ALREADY carries `manifestUrls`: the new output
+  // lands under `transcode/<assetId>/<jobId>` and only `renditions` is
+  // rewritten, so the packaged manifests keep pointing at the PREVIOUS encode.
+  // Nothing in the record used to say the two disagreed.
+  //
+  // Deliberately a MARKER, not a clear (issue #1290 decision): `manifestUrls`
+  // stays put so playback keeps working over the previous package, and
+  // GET /:id/delivery resolution is unchanged. A caller that needs the two to
+  // agree reads this flag and re-packages.
+  //
+  // Cleared the moment a package completes and repoints `manifestUrls` (see
+  // `UpdateAssetInput.manifestUrls` below and applyPatch in both repositories),
+  // so "stale" can never outlive the package that resolved it.
+  //
+  // Optional/additive, and absent means NOT stale: documents written before
+  // #1290 lack it and stay valid v1 documents (the reviewState / packagedOutput
+  // precedent), so no schemaVersion bump is required. Only ever `true` — the
+  // not-stale state is the field's absence, matching how `deleteLock` records
+  // "unlocked" by removing itself (applyDeleteLock).
+  //
+  // #1244 (superseded-output deletion) only deletes the previous packaged
+  // prefix AFTER a new package has confirmed `packagedOutput.prefix` +
+  // `manifestUrls.hls` point at the new generation — which is exactly when this
+  // marker clears. So the two agree: while the marker is set the old package is
+  // still there and still playable; when the old package is gone the marker is
+  // already cleared.
+  packagedOutputStale?: boolean;
+  // DRM protection state of the packaged output (ADR-008 §8/D7, issue #1259).
+  // Persisted at `structural.drm` and read back by `fromAssetDocument`, right
+  // beside `packagedOutput` — the same pipeline-derived treatment, so it is
+  // surfaced flat here rather than under a second lifecycle field.
+  //
+  // Optional and additive in exactly the way `packagedOutput` is: absent on
+  // every asset written before #1259, and absent on EVERY asset while
+  // `DRM_ENABLED` is off (ADR-008 D9) — the mappers refuse to write or read the
+  // slot with the flag off, so no schemaVersion bump is required and the clear
+  // path is unchanged. Never carries key material (D4).
+  drm?: AssetDrm;
+  // Flag-off preservation carrier (ADR-008 D9). Populated by
+  // `fromAssetDocument` ONLY when `DRM_ENABLED` is off and the document already
+  // holds a `structural.drm` block, and read ONLY by `toAssetDocument`, which
+  // writes it straight back — so an unrelated write with the flag off cannot
+  // delete protection state that an earlier flag-on run persisted. Symbol-keyed
+  // on purpose: invisible to `JSON.stringify` (so it can never reach a response
+  // or a log), copied by object spread (so it survives every patch helper). See
+  // the `PRESERVED_DRM` comment in src/types/drm.ts. Not domain state — no
+  // route, service or projection reads it.
+  [PRESERVED_DRM]?: AssetDrm;
   // ABR renditions produced by transcoding (issue #8). Populated on the SOURCE
   // asset when a transcode job completes; undefined until then.
   renditions?: Rendition[];
@@ -611,6 +757,13 @@ export type Asset = {
   // (issue #7). Workspace-local MinIO keys; undefined until the first
   // successful extraction. A later extraction replaces the list wholesale.
   thumbnails?: string[];
+  // Scaled variants of the above, when the extraction ran with
+  // `THUMBNAIL_MULTI_SIZE=true` (issue #1303). Undefined when the flag was off
+  // (the default) or when no scaled object landed; `thumbnails` and its index
+  // meaning are unaffected either way. Replaced wholesale by a later
+  // extraction, INCLUDING a flag-off one, which clears it — so every
+  // `fullObjectKey` here always names a key in the current `thumbnails`.
+  thumbnailSizes?: ThumbnailSize[];
   // Free-form, operator-defined key-value metadata (issue #12). A JSON object
   // stored alongside the fixed schema fields; values must be JSON-serializable.
   // Undefined until the operator sets any metadata. Distinct from
@@ -620,6 +773,12 @@ export type Asset = {
   // First-class, free-form string labels (issue #11). Deduplicated, order
   // preserved. Matched by SearchQuery.tags. Undefined until the first tag is set.
   tags?: string[];
+  // Per-tag provenance (issue #1360), keyed by tag value. ANNOTATION ONLY:
+  // `tags` above stays the source of truth for membership, and an entry here
+  // for a non-member tag is ignored. Undefined on every asset written before
+  // #1360 and on any asset whose tags all predate it; a member tag with no
+  // entry reads as `{ addedBy: null, addedAt: null }` (tagProvenanceFor()).
+  tagProvenance?: Record<string, TagProvenance>;
   // Multi-language audio tracks (issue #18). Editorial descriptors managed via
   // the dedicated /:id/audio-tracks routes. Undefined until the first track is
   // added.
@@ -684,6 +843,39 @@ export type Asset = {
   // behaviour (the first-listed stack). Not exposed on UpdateAssetInput — an
   // asset's stack never changes.
   stackName?: string;
+  // Media ID (ADR-028, issue #1366): the short, human-quotable permanent
+  // identifier `<CODE>-<NUMBER>` (e.g. `A7KD-000001`), where the code is
+  // assigned once per workspace and the number comes from a monotonic
+  // per-workspace counter. Minted by the repository on create and never
+  // reissued — not after archive, not after purge.
+  //
+  // READ-ONLY on the API: it is deliberately absent from both CreateAssetInput
+  // and UpdateAssetInput below, so a client-supplied value has nowhere to land
+  // (the route body schemas strip unknown keys, and the published create body
+  // is additionalProperties: false). Optional on the type because assets created
+  // before #1366 carry none until the backfill runs.
+  mediaId?: string;
+  // Who created the asset (issue #1369), captured ONCE at creation time and
+  // IMMUTABLE thereafter. Persisted in the ADR-005 `administrative` namespace
+  // beside `createdAt` (system-owned provenance of WHO, next to WHEN), never
+  // under editorial `descriptive`.
+  //
+  // Three-state on purpose, and `null` is a first-class value:
+  //   - a `CreatedBy` — the acting principal resolved at create time.
+  //   - `null`        — no creator was recorded: either the asset predates this
+  //                     field (every asset written before #1369) or it was
+  //                     created on a path with no resolvable principal. Reads
+  //                     MUST surface this as `null`, never fail — the whole
+  //                     point of the field being additive with no migration.
+  //   - `undefined`   — in-memory "not loaded/not set"; `createdByFor()` folds
+  //                     it onto the same `null` the read contract publishes, so
+  //                     callers never have to tell the two apart.
+  //
+  // Absent from `UpdateAssetInput` so no patch path has anywhere to write it,
+  // and re-asserted from the existing asset by both repository tiers' patch
+  // application — immutability is enforced at the repository, not only by the
+  // route body schema.
+  createdBy?: CreatedBy | null;
   createdAt: string;
   updatedAt: string;
 };
@@ -708,6 +900,10 @@ export type CreateAssetInput = {
   metadata?: Record<string, unknown>;
   // Optional first-class tags supplied at creation time (issue #11).
   tags?: string[];
+  // Actor to record as `addedBy` for the tags supplied above (issue #1360).
+  // Omitted (or null) by every system/internal caller that has no resolvable
+  // principal, in which case the created tags carry `addedBy: null`.
+  tagsAddedBy?: string | null;
   // How the asset is entering the system (ADR-005). Defaults to 'upload'.
   sourceMethod?: AssetSourceMethod;
   originUri?: string;
@@ -715,6 +911,14 @@ export type CreateAssetInput = {
   // repository stamps `currentDocumentStackName()` — and supplied only by a
   // caller that knows the stack while not running inside its context (tests).
   stackName?: string;
+  // Who is creating the asset (issue #1369). Supplied by the request-bound
+  // create paths from the acting principal (`getActingPrincipal`,
+  // src/auth/principal.ts); omitted (or null) by every system/internal caller
+  // with no resolvable principal, which stores NOTHING and therefore reads back
+  // as `createdBy: null` — the same value a pre-#1369 asset reads as. Recorded
+  // VERBATIM as given at creation time: the stored label is a snapshot, not a
+  // live lookup, so a later rename upstream does not rewrite history.
+  createdBy?: CreatedBy | null;
 };
 
 // Mutable fields accepted by PATCH. `status` is validated against the state
@@ -752,8 +956,12 @@ export type UpdateAssetInput = {
   technicalMetadata?: TechnicalMetadata | null;
   technicalMetadataError?: string;
   // Set by the packaging pipeline (issue #9). Writing `manifestUrls` clears any
-  // prior `packagingError`; writing `packagingError` records a failure and
-  // leaves `manifestUrls` untouched. Neither field changes `status`.
+  // prior `packagingError` — and, since #1290, any prior `packagedOutputStale`
+  // marker: the write IS the repoint onto the new package, so the recorded
+  // disagreement between manifests and renditions is resolved by definition.
+  // Writing `packagingError` records a failure and leaves `manifestUrls`
+  // untouched (a failed package leaves a stale marker standing, correctly).
+  // Neither field changes `status`.
   manifestUrls?: ManifestUrls;
   packagingError?: string;
   // Set by the packaging pipeline (issue #502) alongside `manifestUrls`: the
@@ -761,12 +969,28 @@ export type UpdateAssetInput = {
   // manifest keys) captured from the packager callback's `outputPath`. Does not
   // change `status`. Additive — omitted on legacy packaging callbacks.
   packagedOutput?: PackagedOutput;
+  // Set by the transcode completion handler (issue #1290) when an encode
+  // succeeds on an asset that already has packaged output: `true` records that
+  // the packaged manifests describe an OLDER encode than `renditions`. `false`
+  // clears the marker (stored as absence, so documents stay clean). Does not
+  // change `status` and never touches `manifestUrls` — see the field comment on
+  // `Asset.packagedOutputStale`. Writing `manifestUrls` clears it implicitly, so
+  // the package-complete path does not have to remember to.
+  packagedOutputStale?: boolean;
   // Set by the transcode pipeline (issue #8) on the source asset when a
   // transcode job completes. Does not change `status`.
   renditions?: Rendition[];
   // Set by the thumbnail pipeline (issue #7). Replaces the asset's thumbnail
   // key list wholesale. Does not change `status`.
   thumbnails?: string[];
+  // Set by the thumbnail pipeline on EVERY extraction (issue #1303). Replaces
+  // the asset's scaled-variant list wholesale; an empty list is stored as
+  // absence, so "the flag is on but nothing scaled landed", "ran with the flag
+  // off" and "never ran multi-size" are all the same document. The flag-off
+  // path sends `[]` rather than omitting the field, so it CLEARS any list left
+  // by an earlier flag-on run — `thumbnails` is replaced wholesale by every
+  // run, so a size list keyed on `fullObjectKey` can never outlive it.
+  thumbnailSizes?: ThumbnailSize[];
   // Free-form operator metadata (issue #12). On PATCH this is SHALLOW-MERGED
   // into any existing metadata: top-level keys present here override existing
   // keys, all other existing keys are preserved. To replace the whole object
@@ -778,6 +1002,12 @@ export type UpdateAssetInput = {
   // First-class tags (issue #11). On PATCH this REPLACES the asset's tag list
   // wholesale (deduplicated). Append/remove-one live behind POST/DELETE /:id/tags.
   tags?: string[];
+  // Actor to record as `addedBy` for tags this patch introduces (issue #1360).
+  // Read ONLY when `tags` is present; tags that survive the replacement keep
+  // their existing provenance, and tags that disappear lose theirs. Omitted (or
+  // null) on any write path with no resolvable principal, which records
+  // `addedBy: null` rather than fabricating an actor.
+  tagsAddedBy?: string | null;
   // Multi-language tracks (issue #18). On update these REPLACE the asset's
   // respective track list wholesale; the add/remove-one semantics live behind
   // the dedicated /:id/audio-tracks and /:id/subtitle-tracks routes.
@@ -794,6 +1024,25 @@ export type UpdateAssetInput = {
   // technicalMetadata/technicalMetadataError semantics. Does not change `status`.
   sceneMetadata?: SceneMetadata | null;
   sceneDetectionError?: string;
+  // Set by the packaging pipeline's key-acquisition step (issue #1264, ADR-008
+  // §6 steps 6/8) and by the packager callbacks that settle protection. Replaces
+  // the asset's DRM block wholesale — the step always writes a COMPLETE
+  // `AssetDrm` (it holds every field it needs: status, providerId, scheme,
+  // systems, keyIds, requestedAt), so there is no partial-merge semantics to get
+  // wrong. Does NOT change `status`: an asset whose DRM step failed is still
+  // `ready` with `drm.status = 'failed'` (ADR-008 §8), exactly like
+  // `packagingError`.
+  //
+  // NO KEY MATERIAL (ADR-008 D4): `AssetDrm` carries key IDENTIFIERS and has no
+  // `key` member, so this write path cannot persist a content key.
+  //
+  // NOT reachable from `PATCH /api/v1/assets/:id`: that route validates its body
+  // with its own Zod schema (src/routes/assets.ts) which has no `drm` member, so
+  // protection state stays pipeline-derived and system-written. Persistence is
+  // additionally gated by `DRM_ENABLED` at the document mapper
+  // (`toAssetDocument`, src/data/asset-document.ts:719), which is what keeps the
+  // flag-off deployment byte-for-byte unchanged (D9).
+  drm?: AssetDrm;
 };
 
 // Input to the dedicated attach-external-id write path (issue #577). The
@@ -965,6 +1214,19 @@ export function isUlid(value: string): boolean {
   return ULID_PATTERN.test(value);
 }
 
+// Result of `AssetRepository.assignMediaIdIfMissing` (ADR-028, issue #1367).
+//
+// Three outcomes, deliberately distinct so a backfill run can report what it
+// did without re-reading anything:
+//   * `assigned`    — this call allocated a number and persisted the Media ID.
+//   * `already-set`  — the asset already had one; nothing written, no number
+//                      allocated (so the counter did not move).
+//   * `not-found`    — unknown id (or a purged tombstone): nothing to assign.
+export type MediaIdAssignment =
+  | { outcome: 'assigned'; mediaId: string }
+  | { outcome: 'already-set'; mediaId: string }
+  | { outcome: 'not-found' };
+
 export interface AssetRepository {
   create(input: CreateAssetInput): Promise<Asset>;
   get(id: string): Promise<Asset | undefined>;
@@ -989,6 +1251,48 @@ export interface AssetRepository {
   // TAMS flow-id push-down in couch-search-repo.ts), so CouchDB filters within
   // the tenant database rather than the caller paging the whole asset set.
   getByExternalId(namespace: string, id: string): Promise<Asset | undefined>;
+  // Resolve an asset by its Media ID (ADR-028 §6.6, issue #1368), scoped to the
+  // repository's (structurally isolated) workspace — one CouchDB database is one
+  // workspace here, so a Media ID minted in another workspace is invisible and
+  // reads as undefined (the route maps that to 404, never a cross-workspace
+  // leak). Used by the `/by-media-id/:mediaId` resolver route.
+  //
+  // The argument MUST already be canonical (upper case, single hyphen): the
+  // stored value and the top-level `mediaId` mirror are always canonical and the
+  // CouchDB push-down is an exact `$eq`, which is case-sensitive. Callers run
+  // `normaliseMediaId` (data/media-id.ts) first; both implementations normalise
+  // defensively so a direct caller cannot get a false miss.
+  //
+  // Index-backed, NOT a linear scan: the CouchDB implementation queries the
+  // top-level `mediaId` mirror written by `toDoc` (couch-asset-repo.ts),
+  // exactly as getBySlug queries the `slug` mirror.
+  getByMediaId(mediaId: string): Promise<Asset | undefined>;
+  // Mint and persist a Media ID for ONE asset that does not have one yet
+  // (ADR-028, issue #1367 — the backfill of assets created before #1366).
+  //
+  // This is the DEDICATED system write seam for `administrative.mediaId` on an
+  // EXISTING asset, mirroring setDeleteLock / setStorageTier / attachExternalId:
+  // `mediaId` is read-only on the API and absent from `UpdateAssetInput`, so the
+  // editorial patch path cannot and must not carry it.
+  //
+  // It uses the SAME registry and counter as live minting (`mintMediaId`,
+  // data/media-id.ts) — the per-workspace code claim and the monotonic number
+  // counter — so a backfilled identifier is indistinguishable from a minted one
+  // and can never collide with one.
+  //
+  // CONTRACT, which is what makes the backfill idempotent and re-runnable:
+  //   * `already-set` — the asset ALREADY carries a Media ID. Nothing is
+  //     written, and NO number is allocated, so the counter does not move. This
+  //     is the branch every asset takes on a second run.
+  //   * `assigned` — the asset had none, a number was allocated, and the value
+  //     was persisted. Returns the value written.
+  //   * `not-found` — no such asset (unknown id, or a purged tombstone), so
+  //     there is nothing to assign.
+  // An existing Media ID is NEVER overwritten or reissued, including when a
+  // concurrent writer (a live create, or a second backfill worker) assigns one
+  // between this call's read and its write: the loser keeps the winner's value
+  // and reports `already-set`.
+  assignMediaIdIfMissing(id: string): Promise<MediaIdAssignment>;
   // Attach or change an upstream external identifier on an asset (issue #577,
   // ADR-019). This is the DEDICATED system write path for the
   // `administrative.externalIdentifiers` set — distinct from `update()` (the
@@ -1399,6 +1703,176 @@ export function currentVersionId(versions: readonly Asset[]): string | undefined
   return ordered[ordered.length - 1].id;
 }
 
+// ---------------------------------------------------------------------------
+// Per-tag provenance (issue #1360)
+// ---------------------------------------------------------------------------
+
+// Who attached a tag, and when. `tags: string[]` (issue #11) remains the SOLE
+// source of truth for membership — this is a side map keyed by tag value that
+// annotates it, never a replacement for it.
+//
+// Both members are nullable because "unknown" is a real, expected state:
+//   - `addedBy: null` — no actor was resolvable on the write path, or the tag
+//     predates this field (an asset written before #1360 carries no provenance).
+//   - `addedAt: null`  — the time the tag was attached is genuinely unknown; we
+//     do NOT backfill a fabricated timestamp (e.g. the asset's updatedAt) for a
+//     pre-existing tag, since that would read as a fact we never recorded.
+// A tag with no entry at all reads as `{ addedBy: null, addedAt: null }` via
+// `tagProvenanceFor()`, which is what makes the field backward compatible with
+// zero data migration.
+export type TagProvenance = {
+  addedBy: string | null;
+  addedAt: string | null;
+};
+
+// Own-property read of a provenance map (issue #1360 hardening).
+//
+// A stored provenance map arrives either as a literal built in-process or as a
+// `JSON.parse`d CouchDB document body, so it carries `Object.prototype`, while
+// the key is an unvalidated caller-supplied tag (CONTRACT: `tagSchema` =
+// `z.string().min(1).max(128)`, src/routes/assets.ts:509). A plain `map[tag]`
+// therefore resolves tags named `constructor`, `toString`, `valueOf` or
+// `hasOwnProperty` to the truthy INHERITED member, which would be carried over
+// as `{ addedBy: undefined, addedAt: undefined }` — a shape
+// `TagProvenanceSchema` rejects (`addedBy`/`addedAt` are `z.string().nullable()`,
+// NOT optional — CONTRACT: src/data/asset-document.ts:384), failing the write on
+// the CouchDB tier at `AssetDocumentSchema.parse` (src/data/couch-asset-repo.ts).
+// Gate every lookup on own-property, the pattern already used by
+// `projectDrmStackConfig` (src/drm/drm-config.ts:500).
+function ownProvenanceEntry(
+  provenance: Readonly<Record<string, TagProvenance>> | undefined,
+  tag: string
+): TagProvenance | undefined {
+  if (provenance === undefined || provenance === null) return undefined;
+  if (!Object.prototype.hasOwnProperty.call(provenance, tag)) return undefined;
+  return provenance[tag];
+}
+
+// Recompute the provenance map for a new tag list, given the previous list and
+// its provenance. PURE (no I/O, no mutation of the inputs) so both repository
+// tiers can reuse it and the CouchDB tier can safely re-run it inside
+// `updateWithRetry`'s conflict-retry loop.
+//
+// Rules (issue #1360 acceptance):
+//   - a tag that is NEW on the asset        -> `{ addedBy, addedAt: now }`
+//   - a tag that already had provenance     -> carried over VERBATIM, so
+//     re-adding an existing tag is idempotent and a PATCH that keeps a tag
+//     keeps its original actor/time
+//   - a tag that survives but never had provenance (pre-#1360 "legacy" tag)
+//     -> still no entry, so it keeps reading as unknown rather than being
+//     re-stamped with whoever happened to run the next write
+//   - a tag that is gone from `nextTags`    -> its entry is dropped
+// An empty result is returned as `undefined` (stored as ABSENCE), so an asset
+// that never had provenance and one whose last provenanced tag was removed are
+// byte-identical documents — the same convention as `tags`/`thumbnailSizes`.
+export function applyTagProvenance(
+  existingTags: readonly string[],
+  existingProvenance: Readonly<Record<string, TagProvenance>> | undefined,
+  nextTags: readonly string[],
+  addedBy: string | null,
+  now: string
+): Record<string, TagProvenance> | undefined {
+  const previous = new Set(existingTags);
+  // Null-prototype result map: a tag is ANY caller-supplied string (CONTRACT:
+  // `tagSchema` = `z.string().min(1).max(128)`, src/routes/assets.ts:509), so it
+  // may be `__proto__`. On a `{}` map `next['__proto__'] = ...` hits the
+  // inherited setter and silently drops the entry instead of recording it; with
+  // a null prototype it becomes an ordinary own key that survives
+  // `JSON.stringify`/`JSON.parse` round-tripping through CouchDB.
+  const next: Record<string, TagProvenance> = Object.create(null) as Record<string, TagProvenance>;
+  for (const tag of nextTags) {
+    const carried = ownProvenanceEntry(existingProvenance, tag);
+    if (carried) {
+      // Idempotent: an already-provenanced tag keeps its original actor + time.
+      next[tag] = { addedBy: carried.addedBy, addedAt: carried.addedAt };
+      continue;
+    }
+    if (previous.has(tag)) {
+      // Legacy survivor: membership predates provenance, so leave it unknown.
+      continue;
+    }
+    next[tag] = { addedBy, addedAt: now };
+  }
+  return Object.keys(next).length > 0 ? next : undefined;
+}
+
+// Read the provenance of every tag an asset currently carries (issue #1360).
+// `tags` is the source of truth, so the result has exactly one entry per
+// current tag: a stored entry when there is one, otherwise the unknown pair
+// `{ addedBy: null, addedAt: null }`. A stale entry for a tag that is no longer
+// a member is ignored rather than returned, so the map can never contradict
+// membership. Never throws on a legacy asset (that is the whole point).
+export function tagProvenanceFor(
+  asset: Pick<Asset, 'tags' | 'tagProvenance'>
+): Record<string, TagProvenance> {
+  // Null-prototype for the same reason as `applyTagProvenance`: a tag named
+  // `__proto__` must read back as an own key rather than reassigning this map's
+  // prototype (which would drop the entry and contradict `tags`).
+  const out: Record<string, TagProvenance> = Object.create(null) as Record<string, TagProvenance>;
+  for (const tag of asset.tags ?? []) {
+    const entry = ownProvenanceEntry(asset.tagProvenance, tag);
+    out[tag] = entry
+      ? { addedBy: entry.addedBy, addedAt: entry.addedAt }
+      : { addedBy: null, addedAt: null };
+  }
+  return out;
+}
+
+// ---------------------------------------------------------------------------
+// Immutable creator (issue #1369)
+// ---------------------------------------------------------------------------
+
+// Who created an asset. `id` is the acting principal recorded at creation time
+// (CONTRACT: `ActingPrincipal.id`, src/auth/principal.ts — either a trusted
+// service caller's forwarded `X-User-Id` or the single deployment-wide operator
+// principal's `kind`). `name` is an OPTIONAL display label for that id
+// (`ActingPrincipal.name`, from `X-User-Name`): decoration only, absent whenever
+// no trustworthy name was supplied, and never an identity.
+//
+// `id` is REQUIRED here on purpose: "a creator with no id" is not a state worth
+// representing — that case is the whole-value `null` documented on
+// `Asset.createdBy`, which is also what every pre-#1369 asset reads as.
+export type CreatedBy = {
+  id: string;
+  name?: string;
+};
+
+// Normalise a creator value for STORAGE at creation time (issue #1369). Pure,
+// non-throwing, so both repository tiers call it on the create path.
+//
+// Rules:
+//   - nothing usable (absent / null / blank id) -> `null`: store no creator at
+//     all rather than a half-recorded one. The asset then reads exactly like a
+//     pre-#1369 asset, which is a documented, non-failing state.
+//   - a blank-or-absent name -> the `name` key is DROPPED entirely (not stored
+//     as an empty string), so "no name was supplied" is one shape, not two.
+//   - both are trimmed and otherwise kept verbatim: an identifier is
+//     case-sensitive, and a display name's capitalisation is the user's.
+export function normalizeCreatedBy(value: CreatedBy | null | undefined): CreatedBy | null {
+  if (!value) {
+    return null;
+  }
+  const id = typeof value.id === 'string' ? value.id.trim() : '';
+  if (id.length === 0) {
+    return null;
+  }
+  const name = typeof value.name === 'string' ? value.name.trim() : '';
+  return name.length > 0 ? { id, name } : { id };
+}
+
+// Read an asset's creator (issue #1369). The READ-CONTRACT accessor: it folds
+// the in-memory `undefined` ("not set / pre-#1369") onto the same `null` the API
+// publishes, so a legacy asset reads as `null` and NOTHING on the read path has
+// to branch on which of the two it got. Never throws — that is the acceptance
+// criterion for legacy assets.
+export function createdByFor(asset: Pick<Asset, 'createdBy'>): CreatedBy | null {
+  const stored = asset.createdBy;
+  if (!stored) {
+    return null;
+  }
+  return stored.name !== undefined ? { id: stored.id, name: stored.name } : { id: stored.id };
+}
+
 // Deduplicate a tag list while preserving first-seen order (issue #11).
 export function normalizeTags(tags: readonly string[]): string[] {
   const seen = new Set<string>();
@@ -1513,6 +1987,12 @@ export class InMemoryAssetRepository implements AssetRepository {
   // every `{ resourceType: 'asset' }` Mango selector. The value is unused (only
   // membership matters for the read path); a boolean keeps the intent explicit.
   private readonly tombstones = new Set<string>();
+  // In-process Media ID minter (ADR-028 §6.4, issue #1366): one code per
+  // repository instance (a repository instance IS one workspace here) plus a
+  // monotonic counter, so bare local runs with no CouchDB still mint Media IDs.
+  // Monotonic and independent of `store`/`tombstones`, so archiving or purging
+  // the highest-numbered asset cannot cause reuse.
+  private readonly mediaIds = new InMemoryMediaIdMinter();
 
   async create(input: CreateAssetInput): Promise<Asset> {
     if (input.parentId) {
@@ -1532,6 +2012,8 @@ export class InMemoryAssetRepository implements AssetRepository {
       id: localId,
       name: input.name,
       slug,
+      // Media ID (issue #1366), minted here and never accepted from `input`.
+      mediaId: this.mediaIds.mint(),
       description: input.description,
       status: 'uploading',
       parentId: input.parentId,
@@ -1541,12 +2023,23 @@ export class InMemoryAssetRepository implements AssetRepository {
       statusHistory: initialHistory(now),
       metadata: input.metadata,
       tags: input.tags ? normalizeTags(input.tags) : undefined,
+      // Per-tag provenance for creation-time tags (issue #1360). Every tag on a
+      // fresh asset is new, so each one is stamped with the supplied actor (or
+      // null when the caller has none) at `now`.
+      tagProvenance: input.tags
+        ? applyTagProvenance([], undefined, normalizeTags(input.tags), input.tagsAddedBy ?? null, now)
+        : undefined,
       sourceMethod: method,
       originUri: input.originUri,
       provenance: initialProvenance(now, method),
       // Durable stack identity (issue #1097). Undefined outside a request,
       // which preserves the previous default-stack behaviour.
       stackName: input.stackName ?? currentDocumentStackName(),
+      // Immutable creator (issue #1369), recorded VERBATIM as supplied at
+      // creation time. `null` when the caller had no resolvable principal, which
+      // is stored as absence by the document mapper and read back as `null` —
+      // identical to a pre-#1369 asset.
+      createdBy: normalizeCreatedBy(input.createdBy),
       createdAt: now,
       updatedAt: now
     };
@@ -1610,6 +2103,62 @@ export class InMemoryAssetRepository implements AssetRepository {
       }
     }
     return undefined;
+  }
+
+  // Resolve by Media ID (ADR-028 §6.6, issue #1368). Scans this store, which
+  // holds exactly one tenant's assets, so the lookup is inherently
+  // workspace-scoped — mirroring getBySlug's isolation; a Media ID minted by
+  // another repository instance simply is not here. The comparison is on the
+  // canonical form (normaliseMediaId) so a lower- or mixed-case value resolves
+  // the same asset as the stored upper-case one, and an input that is not a
+  // Media ID at all misses rather than matching something unrelated.
+  async getByMediaId(mediaId: string): Promise<Asset | undefined> {
+    const canonical = normaliseMediaId(mediaId);
+    if (!canonical) {
+      return undefined;
+    }
+    for (const a of this.store.values()) {
+      if (a.mediaId === canonical) {
+        return { ...a };
+      }
+    }
+    return undefined;
+  }
+
+  // Backfill one asset's Media ID (ADR-028, issue #1367). Uses the SAME
+  // in-process minter live creates use (`this.mediaIds`), so a backfilled
+  // identifier shares the workspace code and the monotonic counter with every
+  // minted one and cannot collide with a later create.
+  //
+  // The "already has one" check comes BEFORE the mint, which is what keeps a
+  // re-run free: on a second pass every asset short-circuits here, so
+  // `InMemoryMediaIdMinter.mint()` is never called and the counter does not
+  // advance. An existing value is never overwritten.
+  async assignMediaIdIfMissing(id: string): Promise<MediaIdAssignment> {
+    const existing = this.store.get(id);
+    if (!existing) {
+      // Unknown id, or a purged asset (tombstones live in `this.tombstones`,
+      // never in `store`): nothing to assign.
+      return { outcome: 'not-found' };
+    }
+    if (existing.mediaId) {
+      return { outcome: 'already-set', mediaId: existing.mediaId };
+    }
+    const mediaId = this.mediaIds.mint();
+    // Re-read before writing. This store is single-threaded, but an `await` in
+    // a caller's loop can still interleave another repository call, and the
+    // no-overwrite guarantee is a property of this method rather than of its
+    // callers — so a value that appeared in the meantime wins and the number
+    // minted here is simply skipped (a gap is in contract, reuse is not).
+    const current = this.store.get(id);
+    if (!current) {
+      return { outcome: 'not-found' };
+    }
+    if (current.mediaId) {
+      return { outcome: 'already-set', mediaId: current.mediaId };
+    }
+    this.store.set(id, { ...current, mediaId });
+    return { outcome: 'assigned', mediaId };
   }
 
   // Resolve by external identifier (issue #576, ADR-019). Scans this store, which
@@ -1737,6 +2286,12 @@ export class InMemoryAssetRepository implements AssetRepository {
     }
     const now = new Date().toISOString();
     const next: Asset = { ...existing, updatedAt: now };
+    // Immutable creator (issue #1369). Re-asserted from the EXISTING asset
+    // before any patch field is applied, so the stored value survives every
+    // write path regardless of what a runtime patch object happens to carry —
+    // `UpdateAssetInput` has no `createdBy` member, and this line is what makes
+    // that a repository-enforced invariant rather than a type-only one.
+    next.createdBy = existing.createdBy;
     if (patch.name !== undefined) next.name = patch.name;
     if (patch.description !== undefined) next.description = patch.description;
     if (patch.objectKey !== undefined) next.objectKey = patch.objectKey;
@@ -1769,6 +2324,12 @@ export class InMemoryAssetRepository implements AssetRepository {
       next.manifestUrls = patch.manifestUrls;
       // A successful packaging result clears any stale error.
       next.packagingError = undefined;
+      // ...and the packaged-output-stale marker (issue #1290): this write IS the
+      // repoint of the manifests onto freshly packaged output, so the recorded
+      // disagreement with `renditions` is resolved. Enforced here (not only at
+      // the call site in pipeline/packaging.ts) so the invariant "manifestUrls
+      // written => not stale" holds for EVERY writer of the field.
+      next.packagedOutputStale = undefined;
     }
     if (patch.packagingError !== undefined) {
       next.packagingError = patch.packagingError;
@@ -1776,17 +2337,39 @@ export class InMemoryAssetRepository implements AssetRepository {
     if (patch.packagedOutput !== undefined) {
       next.packagedOutput = patch.packagedOutput;
     }
+    // Packaged-output staleness (issue #1290). `true` marks, `false` clears —
+    // stored as absence so an asset that was never stale and one whose marker
+    // was cleared are byte-identical, and pre-#1290 documents round-trip clean.
+    if (patch.packagedOutputStale !== undefined) {
+      next.packagedOutputStale = patch.packagedOutputStale ? true : undefined;
+    }
     if (patch.renditions !== undefined) {
       next.renditions = patch.renditions;
     }
     if (patch.thumbnails !== undefined) {
       next.thumbnails = patch.thumbnails;
     }
+    // Multi-size variants (issue #1303). Stored as absence when empty so an
+    // asset that never ran multi-size and one whose sizes all failed are
+    // byte-identical documents.
+    if (patch.thumbnailSizes !== undefined) {
+      next.thumbnailSizes = patch.thumbnailSizes.length > 0 ? patch.thumbnailSizes : undefined;
+    }
     if (patch.metadata !== undefined) {
       next.metadata = applyMetadata(existing.metadata, patch.metadata, patch.replaceMetadata ?? false);
     }
     if (patch.tags !== undefined) {
       next.tags = normalizeTags(patch.tags);
+      // Per-tag provenance (issue #1360). Recomputed from the PREVIOUS list +
+      // its provenance, so surviving tags keep theirs, new tags get the acting
+      // principal, and removed tags lose theirs.
+      next.tagProvenance = applyTagProvenance(
+        existing.tags ?? [],
+        existing.tagProvenance,
+        next.tags,
+        patch.tagsAddedBy ?? null,
+        now
+      );
     }
     if (patch.audioTracks !== undefined) {
       next.audioTracks = patch.audioTracks;
@@ -1807,6 +2390,11 @@ export class InMemoryAssetRepository implements AssetRepository {
     }
     if (patch.sceneDetectionError !== undefined) {
       next.sceneDetectionError = patch.sceneDetectionError;
+    }
+    // DRM protection state (issue #1264). Replaced wholesale — the writer always
+    // supplies a complete `AssetDrm` — and never touches `status`.
+    if (patch.drm !== undefined) {
+      next.drm = patch.drm;
     }
     if (patch.versionGroupId !== undefined) {
       next.versionGroupId = patch.versionGroupId;

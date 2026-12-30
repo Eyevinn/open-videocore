@@ -47,6 +47,11 @@ export type FfprobeStream = {
   width?: number;
   height?: number;
   channels?: number;
+  // ffprobe's own audio channel-layout string ("stereo", "5.1"), forwarded to
+  // the waveform index when present (issue #1387). AudioTrack carries no layout
+  // field, so it is never derived from `channels` — absent here means absent
+  // there.
+  channel_layout?: string;
   sample_rate?: string | number;
   bit_rate?: string | number;
   duration?: string | number;
@@ -205,6 +210,37 @@ export function parseFfprobe(result: FfprobeResult, now: string): TechnicalMetad
   };
 }
 
+// ffprobe reports the frame rate as a rational STRING; a number would already
+// have lost the 30000/1001 form the waveform step builds its buckets on, so only
+// a usable string is forwarded (issue #1387).
+function rationalString(value: string | number | undefined): string | undefined {
+  if (typeof value !== 'string') return undefined;
+  const trimmed = value.trim();
+  return trimmed === '' || trimmed === '0/0' ? undefined : trimmed;
+}
+
+// `{ channelLayouts: { <streamIndex>: layout } }` for the audio streams that
+// reported one, or undefined when none did — so the spread adds nothing and the
+// index entry simply has no `channelLayout` (never invented from `channels`).
+function audioChannelLayouts(
+  streams: FfprobeStream[]
+): { channelLayouts: Record<number, string> } | undefined {
+  const layouts: Record<number, string> = {};
+  let any = false;
+  // Keyed exactly as parseFfprobe keys AudioTrack.index (`s.index ?? i` over the
+  // AUDIO streams), so a layout always lands on the track it was read from even
+  // for a probe result with no explicit stream indices.
+  streams
+    .filter((s) => s.codec_type === 'audio')
+    .forEach((s, i) => {
+      const layout = typeof s.channel_layout === 'string' ? s.channel_layout.trim() : '';
+      if (layout === '') return;
+      layouts[s.index ?? i] = layout;
+      any = true;
+    });
+  return any ? { channelLayouts: layouts } : undefined;
+}
+
 export type ExtractParams = {
   assetId: string;
   objectKey: string;
@@ -234,6 +270,29 @@ export type ExtractDeps = {
   // Debug sink for the issue #1097 legacy-document fallback notice. Optional:
   // absent => the fallback is silent and behaviour is unchanged.
   stackLog?: StackContextLogger;
+  // Waveform step (issue #1387), dispatched DETACHED after a successful probe.
+  // Optional: absent (or the WAVEFORM_ENABLED flag off, which the step checks
+  // itself) => extraction behaves exactly as before. It is hooked here, not on
+  // the ingest routes, because the step consumes the freshly probed
+  // `technicalMetadata.audioTracks` — which also makes "a re-probe refreshes the
+  // stored tuple" structural: every re-probe path runs this same extractor.
+  // NEVER throws (generateWaveforms swallows and logs), so it cannot turn a
+  // waveform failure into a failed extraction.
+  waveform?: (params: WaveformTrigger) => void;
+};
+
+// What the extractor hands the waveform step: the probed metadata plus the two
+// things only the raw ffprobe result still carries — the EXACT `r_frame_rate`
+// rational (TechnicalMetadata.frameRate is rounded to 3 decimals by
+// parseFrameRate) and each audio stream's `channel_layout` (AudioTrack has no
+// layout field, src/data/asset-repo.ts:344-349, so it is forwarded only when the
+// probe actually reported it and never derived from `channels`).
+export type WaveformTrigger = {
+  assetId: string;
+  objectKey: string;
+  technical: TechnicalMetadata;
+  rawFrameRate?: string;
+  channelLayouts?: Record<number, string | undefined>;
 };
 
 // Run one extraction to completion. NEVER throws: on any failure it records
@@ -297,6 +356,20 @@ async function extractTechnicalMetadataInStack(
       technicalMetadata: metadata,
       ...(advance ? { status: 'ready' as const } : {})
     });
+    // Waveform step (issue #1387), AFTER the metadata write so a reader that
+    // follows the stored index always finds the tuple it was generated from.
+    // Detached and never-throwing: a waveform is not part of the lifecycle.
+    if (deps.waveform && metadata.audioTracks.length > 0) {
+      const video = (result.streams ?? []).find((s) => s.codec_type === 'video');
+      const rawFrameRate = rationalString(video?.r_frame_rate) ?? rationalString(video?.avg_frame_rate);
+      deps.waveform({
+        assetId,
+        objectKey,
+        technical: metadata,
+        ...(rawFrameRate !== undefined ? { rawFrameRate } : {}),
+        ...(audioChannelLayouts(result.streams ?? []) ?? {})
+      });
+    }
   } catch (err) {
     deps.onError?.(err);
     const message = err instanceof Error ? err.message : String(err);

@@ -78,6 +78,16 @@ import { dispatchTranscodeCompletionEvents } from '../pipeline/transcode-complet
 // live failure path — it carries no jobId, so it settles the job the same way it
 // settles the execution: by correlating on a running `package` step.
 import { failPackageJob } from '../pipeline/package-job.js';
+// Machine-readable classification of a packager-reported failure (issue #1338).
+// The callback's `message` is the only signal this path has, so the classifier
+// matches against it; what lands on the step is a code plus a fixed user-safe
+// sentence, never the message itself.
+// #1340: the same callback may also carry a structured `reason` naming the
+// failure class. `normalisePackageFailureReason` is the known-set check.
+import {
+  buildPackageFailureErrorDetail,
+  normalisePackageFailureReason
+} from '../pipeline/package-failure-detail.js';
 import type { AuditEmitter } from '../data/audit-emit.js';
 import type { WebhookDispatcher } from '../services/webhook-dispatcher.js';
 import { keys, type EncoreInstanceRecord } from '../encore-scaler/types.js';
@@ -94,8 +104,24 @@ const packagerSuccessSchema = z.object({
   outputPath: z.string().optional()
 });
 
+// `reason` (issue #1340) is the packager naming the failure CLASS instead of
+// leaving us to infer it from prose. OPTIONAL and loosely typed ON PURPOSE:
+//   - optional, because the packager does not send it yet (verified against
+//     Eyevinn/encore-packager@main, src/callbackListener.ts:88-108, whose
+//     `onPackageFail` POSTs `{ message }` only). A body without it must keep
+//     behaving exactly as before.
+//   - `z.string()` rather than an enum of the known tokens, because the
+//     callback is best-effort and fire-and-forget: the packager never reads our
+//     response (same file — the failure path does not even check `response.ok`).
+//     Rejecting an unrecognised token with a 400 would therefore not correct
+//     anybody; it would DISCARD the failure signal, and the run would go back to
+//     surfacing only at the 15-minute watchdog — the precise outcome #1340
+//     exists to remove. So the known-set check lives one layer in
+//     (`normalisePackageFailureReason`), where an unknown token degrades to the
+//     text classification instead of to nothing.
 const packagerFailureSchema = z.object({
-  message: z.string()
+  message: z.string(),
+  reason: z.string().optional()
 });
 
 const ackSchema = z.object({ ok: z.boolean() });
@@ -109,13 +135,41 @@ const errorSchema = z.object({ error: z.string(), message: z.string().optional()
 //   status      — "NEW"|"QUEUED"|"IN_PROGRESS"|"SUCCESSFUL"|"FAILED"|"CANCELLED"
 //   message     — error message when status=FAILED
 //   output      — array of MediaFile (VideoFile|AudioFile|ImageFile|SubtitleFile)
-//                 VideoFile has: file (path), type ("VideoFile"), videoStreams[{width,height}]
+//                 VideoFile has: file (path), type ("VideoFile"),
+//                 videoStreams[{width,height,codec,...}]
 //
 // We filter output to VideoFile entries only (type === "VideoFile") to extract
 // rendition dimensions. The schema is lenient on unknown fields.
+//
+// `codec` (issue #1293): each videoStreams[i] is a media-analyzer VideoStream,
+// where codec sits alongside profile/pixelFormat/bitDepth which we do not model.
+// Contract verified against the version Encore actually pins —
+// se.svt.oss:media-analyzer 2.0.11 (svt/encore encore-common/build.gradle.kts:8)
+// — whose VideoStream declares `val codec: String?`
+// (svt/media-analyzer@release-2.0.11,
+// src/main/kotlin/se/svt/oss/mediaanalyzer/file/VideoStream.kt:8; nullable there,
+// NOT the non-null `String` of the older release-2.0.7 that Encore does not use).
+// VideoFile.videoStreams is a List<VideoStream> (VideoFile.kt:11-17).
+// It was previously dropped here, so no stored Rendition ever had a codec even
+// though Rendition.codec (src/data/asset-repo.ts:459) and
+// CallbackRendition.codec (src/pipeline/transcode.ts:267) both exist and
+// transcode.ts:446 copies it onto the stored rendition.
+//
+// Modelled NULLISH (`.nullable().optional()`), for two reasons:
+//   1. Upstream is `String?` and Encore sets no Jackson default-property-inclusion,
+//      so a stream with no detected codec serialises as `"codec": null`. A plain
+//      `.optional()` rejects null ("expected string, received null") and the whole
+//      completion callback would 400 — this schema must never reject a completion
+//      over a field we only read for metadata.
+//   2. An output may carry no videoStreams at all.
+// normaliseRenditions below collapses null to undefined so a missing codec is
+// absent rather than null on the stored rendition, which the read schema
+// (renditionSchema, src/routes/assets.ts:1031, `codec: z.string().optional()`,
+// serialiser wired at src/main.ts:256) requires.
 const videoStreamSchema = z.object({
   width: z.number().optional(),
-  height: z.number().optional()
+  height: z.number().optional(),
+  codec: z.string().nullable().optional()
 }).passthrough();
 
 const callbackOutputSchema = z.object({
@@ -310,6 +364,12 @@ function normaliseRenditions(
       width: stream?.width ?? 0,
       height: stream?.height ?? 0,
       objectKey: o.file ?? `rendition-${i + 1}`,
+      // First video stream's codec (issue #1293). Upstream is `String?`, so an
+      // explicit null is collapsed to undefined: CallbackRendition.codec is
+      // `codec?: string` (src/pipeline/transcode.ts:267) and the stored rendition
+      // is read back through `codec: z.string().optional()`
+      // (src/routes/assets.ts:1031), which rejects a literal null.
+      codec: stream?.codec ?? undefined,
       bitrateBps: o.overallBitrate
     };
   });
@@ -627,9 +687,11 @@ export const internalRouter: FastifyPluginAsync<InternalRouterOptions> = async (
   // Packager failure callback (issue #9, attribution hardened by #209). No auth
   // — see file header.
   // Path: {CallbackUrl}/packagerCallback/failure
-  // CONTRACT: body: { message } ONLY — the packager does NOT echo the jobId on
-  //   the failure path (verified from encore-packager callbackListener.ts). So
-  //   we cannot correlate the failure by a packager-supplied id. Instead we
+  // CONTRACT: body: { message, reason? } — the packager does NOT echo the jobId
+  //   on the failure path (verified from encore-packager callbackListener.ts).
+  //   `reason` (#1340) is the optional failure class; it is additive and not yet
+  //   sent by the packager, so the handler must behave identically without it.
+  //   We cannot correlate the failure by a packager-supplied id. Instead we
   //   correlate by open-videocore-side EXECUTION STATE: any pipeline execution
   //   currently blocked on a running `package` step is awaiting exactly this
   //   packager callback, so we mark that step (and the execution) failed and
@@ -649,8 +711,30 @@ export const internalRouter: FastifyPluginAsync<InternalRouterOptions> = async (
     },
     async (request, reply) => {
       const message = request.body.message;
-      // Always log — this is the durable record when no execution matches.
-      fastify.log.error({ msg: 'packager reported failure', message });
+      // #1340: validate the optional structured reason against the known set
+      // HERE, so everything downstream deals in a canonical token or in
+      // nothing. A token we do not know is logged once and then treated as
+      // absent: the message classification still runs, so the failure is still
+      // attributed in seconds — only the sharper code is lost. Never a 4xx; see
+      // the schema comment for why rejecting the body would be the worse
+      // outcome.
+      const failureReason = normalisePackageFailureReason(request.body.reason);
+      if (request.body.reason !== undefined && failureReason === undefined) {
+        fastify.log.warn({
+          msg: 'packager failure reason not recognised; classifying from the message instead',
+          // Server-side only, like the `message` logged just below, and the one
+          // way an operator sees the packager drifting from the known set.
+          reason: request.body.reason
+        });
+      }
+      // Always log — this is the durable record when no execution matches. The
+      // `reason` member is spread in ONLY when a known one was sent, so a
+      // callback without one logs the identical record it logged before #1340.
+      fastify.log.error({
+        msg: 'packager reported failure',
+        message,
+        ...(failureReason !== undefined ? { reason: failureReason } : {})
+      });
 
       // This callback carries NO identifier of ours — not even an assetId — so
       // there is no stack identity to decode (issue #1058). Attribution is by
@@ -677,6 +761,18 @@ export const internalRouter: FastifyPluginAsync<InternalRouterOptions> = async (
                 );
                 if (!hasRunningPackage) continue;
                 const reason = `packager failure: ${message}`;
+                // #1338: classify the packager's message into a stable code so a
+                // caller can branch (unparseable media -> re-ingest; rejected
+                // credential -> operator fix; anything else -> retry) instead of
+                // scraping `reason`. The detail carries the code and a fixed
+                // user-safe sentence ONLY — `message` can contain the transcoder
+                // job URL the packager was pointed at, and it stays where it
+                // already was: on `error` and in the fastify.log.error above.
+                // #1340: a known `reason` asserts the class outright and wins
+                // over the message matching; without one (today's packager)
+                // this is the pre-#1340 call verbatim. The reason is mapped to
+                // a code only — never copied into the detail.
+                const errorDetail = buildPackageFailureErrorDetail(message, failureReason);
                 const runningPackageStep = execution.steps.find(
                   (s) => s.name === 'package' && s.status === 'running'
                 );
@@ -686,6 +782,7 @@ export const internalRouter: FastifyPluginAsync<InternalRouterOptions> = async (
                         ...s,
                         status: 'failed' as const,
                         error: reason,
+                        errorDetail,
                         completedAt: now
                       }
                     : s
@@ -700,10 +797,24 @@ export const internalRouter: FastifyPluginAsync<InternalRouterOptions> = async (
                 // step's own jobId (stamped at enqueue), falling back to the
                 // asset's in-flight package job. Best-effort — never throws, so
                 // attribution stays as resilient as it was.
-                await failPackageJob(
+                const failedPackageJobId = await failPackageJob(
                   { jobs: opts.jobRepository, pipeline: opts.pipelineRepository, logger: fastify.log },
                   { jobId: runningPackageStep?.jobId, assetId: execution.assetId },
                   reason
+                );
+                // Settle a pending PROTECTION here too (issue #1265, ADR-008 §12
+                // "Packager fails after encryption started"). This is where a
+                // packager failure is actually attributed — the callback carries
+                // no jobId of ours and never reaches
+                // `PackagingService.handleFailure` — so without this the DRM
+                // block of an encrypted run would stay `pending` forever. Keyed
+                // to the SAME package Job this failure was just recorded on, so
+                // a clear re-package failing cannot mark an earlier protected
+                // run failed. Best-effort and never throws (see
+                // `settleProtectionFailure`); a no-op for every clear asset.
+                await opts.packaging?.settleProtectionFailure(
+                  execution.assetId,
+                  failedPackageJobId
                 );
                 if (opts.webhookDispatcher) {
                   void opts.webhookDispatcher.dispatch({
