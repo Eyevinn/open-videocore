@@ -161,6 +161,14 @@ export class StackCouch {
   // cooldown instead of one per caller. Inside the cooldown the remembered
   // error is re-thrown without a request, so the caller's own error handling is
   // unchanged.
+  //
+  // The JOBS listing's index is additionally created at PROVISION time with the
+  // admin credential (src/routes/provision.ts, step 2c, from JOBS_LIST_INDEX),
+  // so on a stack provisioned by this version that call finds the index already
+  // there; the read-path declaration remains for a stack provisioned before
+  // that step existed. Every other caller (pipeline executions, media-id
+  // lookup) has no provision-time counterpart and relies on this declaration
+  // alone, falling back to its own bounded scan when it fails.
   async ensureIndex(def: MangoIndexDef): Promise<void> {
     const key = `${this.dbName}|${def.ddoc}|${def.name}`;
     if (ensuredIndexes.has(key)) {
