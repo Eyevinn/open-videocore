@@ -46,15 +46,15 @@ const ensuredIndexes = new Set<string>();
 // Per-process memo of index declarations that FAILED, keyed the same way, with
 // the failure and when it happened.
 //
-// Why memoise a failure at all (#1346 review finding 1): the index declaration
-// can be attempted from a read path, and on a database whose runtime credential
-// may not write design documents it fails every time. Without a memo that is a
-// fresh `POST _index` on EVERY request, which is a write attempt per read that
-// can never succeed. Why memoise it only for a COOLDOWN rather than for the
-// process lifetime: the failure may be transient (CouchDB still starting, a
-// node briefly unavailable), and a permanently-disabled declaration would leave
-// such a deployment on the degraded read path until it is restarted. One
-// attempt per cooldown is bounded and still self-healing.
+// Why memoise a failure at all: the index declaration can be attempted from a
+// read path, and on a database whose runtime credential may not write design
+// documents it fails every time. Without a memo that is a fresh `POST _index`
+// on EVERY request, which is a write attempt per read that can never succeed.
+// Why memoise it only for a COOLDOWN rather than for the process lifetime: the
+// failure may be transient (CouchDB still starting, a node briefly
+// unavailable), and a permanently-disabled declaration would leave such a
+// deployment on the degraded read path until it is restarted. One attempt per
+// cooldown is bounded and still self-healing.
 const failedIndexAttempts = new Map<string, { err: unknown; at: number }>();
 
 // How long a failed index declaration suppresses the next attempt.
@@ -116,12 +116,12 @@ export class StackCouch {
     return docs;
   }
 
-  // Mango query. `sort` and `useIndex` are OPTIONAL additions (issue #1337):
-  // every pre-existing caller passes `{ limit, skip }` only and keeps exactly
-  // the previous behaviour, where CouchDB applies skip/limit in its own index
-  // order. A caller that needs database-side ordering passes `sort` — and must
-  // first put a covering index in place with `ensureIndex`, because CouchDB
-  // answers a sorted `_find` with 400 `no_usable_index` otherwise.
+  // Mango query. `sort` and `useIndex` are OPTIONAL additions (issues #1337 /
+  // #1350): every pre-existing caller passes `{ limit, skip }` only and keeps
+  // exactly the previous behaviour, where CouchDB applies skip/limit in its own
+  // index order. A caller that needs database-side ordering passes `sort` — and
+  // must first put a covering index in place with `ensureIndex`, because
+  // CouchDB answers a sorted `_find` with 400 `no_usable_index` otherwise.
   async find(
     selector: Record<string, unknown>,
     opts: {
@@ -149,24 +149,26 @@ export class StackCouch {
     return result.docs;
   }
 
-  // Declare a Mango json index, once per process (issue #1337).
+  // Declare a Mango json index, once per process (issues #1337 / #1350).
   //
   // POST `_index` is idempotent for a given ddoc + name + fields: CouchDB
   // answers `{ result: 'exists' }` instead of rebuilding (nano.d.ts:1824
   // `interface CreateIndexResponse { result: string }`, "created" or "exists").
   //
-  // The index for a provisioned stack is created at PROVISION time with the
-  // admin credential (src/routes/provision.ts, step 2c), so on a stack
-  // provisioned by this version this call finds the index already there. It
-  // remains available as a best-effort declaration for a stack provisioned
-  // before that step existed.
+  // Best effort from a read path: a success is memoised for the process, and so
+  // is a FAILURE — for INDEX_RETRY_COOLDOWN_MS — so a database this credential
+  // cannot write design documents to costs at most one `POST _index` per
+  // cooldown instead of one per caller. Inside the cooldown the remembered
+  // error is re-thrown without a request, so the caller's own error handling is
+  // unchanged.
   //
-  // Attempt bounding (#1346 review finding 1): a success is memoised for the
-  // process, and so is a FAILURE — for INDEX_RETRY_COOLDOWN_MS — so a database
-  // this credential cannot write design documents to costs at most one `POST
-  // _index` per cooldown instead of one per caller. Inside the cooldown the
-  // remembered error is re-thrown without a request, so the caller's own
-  // error handling is unchanged.
+  // The JOBS listing's index is additionally created at PROVISION time with the
+  // admin credential (src/routes/provision.ts, step 2c, from JOBS_LIST_INDEX),
+  // so on a stack provisioned by this version that call finds the index already
+  // there; the read-path declaration remains for a stack provisioned before
+  // that step existed. Every other caller (pipeline executions, media-id
+  // lookup) has no provision-time counterpart and relies on this declaration
+  // alone, falling back to its own bounded scan when it fails.
   async ensureIndex(def: MangoIndexDef): Promise<void> {
     const key = `${this.dbName}|${def.ddoc}|${def.name}`;
     if (ensuredIndexes.has(key)) {
@@ -211,7 +213,7 @@ export class StackCouch {
 
 // Most documents `count` will match. A selector matching more than this reports
 // COUNT_CAP, not the true total — `count` is a CAPPED count, not an exact one.
-// Exported so callers can describe their own `total` honestly (#1346).
+// Exported so callers can describe their own `total` honestly.
 export const COUNT_CAP = 10_000;
 
 function isNotFound(err: unknown): boolean {
@@ -253,7 +255,7 @@ export function isUpdateConflict(err: unknown): boolean {
 }
 
 // "This sorted query has no usable index" — the ONLY `_find` failure a caller
-// may answer by reading the documents itself instead (#1346 review finding 1).
+// may answer by reading the documents itself instead.
 //
 // Contract (apache/couchdb `src/mango/src/mango_error.erl`, fetched
 // 2026-11-10):

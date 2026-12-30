@@ -22,7 +22,13 @@
 // Encore can read source files from the workspace's MinIO bucket. Without these
 // Encore resolves s3:// URIs against AWS S3 and gets a 404.
 export type EncoreS3Config = {
-  endpoint: string;     // full URL, e.g. https://oscaidev-jonas.minio-minio.auto.prod-se.osaas.io
+  // Full URL. The host's second label is the object-store SERVICE the resolved
+  // stack was provisioned on (issue #1404) — `minio-minio` for every stack
+  // provisioned before #1401, e.g.
+  // https://oscaidev-jonas.minio-minio.auto.prod-se.osaas.io — or, when the
+  // in-cluster seam mapped it (issue #991), that service's in-cluster address
+  // `http://<service>.<object-store-serviceId>.svc.cluster.local:8080`.
+  endpoint: string;
   // The object store's access key id FOR THE RESOLVED STACK (issue #1094),
   // produced by resolveEncoreS3Config from that stack's stored config — per
   // stack, no longer a deployment-wide root user. A stack provisioned before

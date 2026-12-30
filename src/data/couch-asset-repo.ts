@@ -31,6 +31,7 @@ import {
   type ExternalIdentifier,
   type ListOptions,
   type ListResult,
+  type MediaIdAssignment,
   type RehydratePhase,
   type SetDeleteLockInput,
   type StorageByteClass,
@@ -48,6 +49,8 @@ import {
   generateUniqueSlug,
   initialHistory,
   initialProvenance,
+  applyTagProvenance,
+  normalizeCreatedBy,
   normalizeTags,
   provenanceForPatch,
   MAX_LIMIT,
@@ -66,10 +69,46 @@ import {
   isTombstoneDoc,
   toTombstoneDocument
 } from './asset-tombstone.js';
-import { updateWithRetry, type StoredDoc, type StackCouch } from './couchdb.js';
+import {
+  isUpdateConflict,
+  updateWithRetry,
+  type MangoIndexDef,
+  type StoredDoc,
+  type StackCouch
+} from './couchdb.js';
+import { mintMediaId, normaliseMediaId } from './media-id.js';
 import { currentDocumentStackName } from '../services/request-stack-context.js';
 
 const RESOURCE_TYPE = 'asset';
+
+// Covering json index for the Media ID equality lookup (ADR-028 §6.5, issue
+// #1368). Fields in index order: the `resourceType` discriminator every asset
+// selector pins (couch-asset-repo.ts RESOURCE_TYPE) then the top-level `mediaId`
+// mirror toDoc() writes. Declared through StackCouch.ensureIndex
+// (CONTRACT: src/data/couchdb.ts:31 — `MangoIndexDef`; :164 — `ensureIndex`),
+// exported so the search backend declares the SAME index rather than a second
+// one over the same fields.
+export const MEDIA_ID_LOOKUP_INDEX: MangoIndexDef = {
+  ddoc: 'assets-by-media-id',
+  name: 'assets-by-media-id',
+  fields: ['resourceType', 'mediaId']
+};
+
+// Write attempts for the Media ID backfill's conditional put (issue #1367).
+// Only an `isUpdateConflict` 409 is retried, and each retry RE-READS and may
+// abandon the write (see assignMediaIdIfMissing), so the budget only has to
+// cover a handful of writers racing one asset document — unlike the number
+// allocator's 128 (MEDIA_NUMBER_MAX_ATTEMPTS), which races every concurrent
+// create in the workspace on ONE counter document.
+export const MEDIA_ID_BACKFILL_WRITE_ATTEMPTS = 8;
+
+// Base backoff before a retried conditional put, grown linearly per attempt —
+// the same shape updateWithRetry applies (couchdb.ts DEFAULT_BACKOFF_MS = 25).
+export const MEDIA_ID_BACKFILL_BACKOFF_MS = 25;
+
+function sleepMs(ms: number): Promise<void> {
+  return new Promise((resolve) => setTimeout(resolve, ms));
+}
 
 // A factory returning the stack's StackCouch, reusing one shared CouchDB
 // connection (nano ServerScope).
@@ -97,10 +136,17 @@ export class CouchAssetRepository implements AssetRepository {
       (s) => this.slugTaken(couch, s),
       input.slug
     );
+    // Media ID (ADR-028 §6.4, issue #1366): resolve the workspace code (one
+    // memoised `get` in steady state) and allocate the running number BEFORE the
+    // asset `put`, so a failed write wastes a number rather than producing an
+    // asset with no Media ID. Gaps are in-contract; reuse is not. Never taken
+    // from `input` — CreateAssetInput has no `mediaId` field.
+    const mediaId = await mintMediaId(couch);
     const asset: Asset = {
       id: localId,
       name: input.name,
       slug,
+      mediaId,
       description: input.description,
       status: 'uploading',
       parentId: input.parentId,
@@ -110,6 +156,12 @@ export class CouchAssetRepository implements AssetRepository {
       statusHistory: initialHistory(now),
       metadata: input.metadata,
       tags: input.tags ? normalizeTags(input.tags) : undefined,
+      // Per-tag provenance for creation-time tags (issue #1360), identical to
+      // the in-memory tier (src/data/asset-repo.ts): every tag on a fresh asset
+      // is new, so each is stamped with the supplied actor (or null) at `now`.
+      tagProvenance: input.tags
+        ? applyTagProvenance([], undefined, normalizeTags(input.tags), input.tagsAddedBy ?? null, now)
+        : undefined,
       sourceMethod: method,
       originUri: input.originUri,
       provenance: initialProvenance(now, method),
@@ -118,6 +170,11 @@ export class CouchAssetRepository implements AssetRepository {
       // can re-enter it even with no ambient context. Undefined outside a
       // request, which preserves the previous default-stack behaviour.
       stackName: input.stackName ?? currentDocumentStackName(),
+      // Immutable creator (issue #1369), identical to the in-memory tier
+      // (src/data/asset-repo.ts): recorded verbatim as supplied, or `null` when
+      // the caller had no resolvable principal — which the document mapper
+      // stores as ABSENCE, so a create with no creator writes pre-#1369 bytes.
+      createdBy: normalizeCreatedBy(input.createdBy),
       createdAt: now,
       updatedAt: now
     };
@@ -168,6 +225,121 @@ export class CouchAssetRepository implements AssetRepository {
       return undefined;
     }
     return fromDoc(doc);
+  }
+
+  // Resolve by Media ID (ADR-028 §6.6, issue #1368). Queries the top-level
+  // `mediaId` mirror emitted by toDoc() below with the same selector style as
+  // getBySlug(). OSC provisions one CouchDB instance per tenant (ADR-003), so
+  // the lookup is inherently workspace-scoped: a Media ID minted in another
+  // workspace lives in another database and cannot be reached from here, which
+  // is what makes the route's 404 leak-free rather than conditional.
+  //
+  // The value is normalised to the canonical upper-case form first
+  // (normaliseMediaId, data/media-id.ts): the mirror is always canonical and a
+  // Mango `$eq` on a string is exact and case-sensitive, so a lower- or
+  // mixed-case input would otherwise miss. An input that is not a Media ID at
+  // all never reaches the database.
+  //
+  // Media IDs are unique within the database by construction (ADR-028 §5/§6), so
+  // at most one document matches and `limit: 1` costs nothing.
+  async getByMediaId(mediaId: string): Promise<Asset | undefined> {
+    const canonical = normaliseMediaId(mediaId);
+    if (!canonical) {
+      return undefined;
+    }
+    const couch = this.couchFor();
+    // Covering index for the equality lookup (ADR-028 §6.5). Best effort and
+    // never fatal: an equality `_find` works without it, and a database whose
+    // runtime credential cannot write design documents must still serve the
+    // read — the same contract couch-pipeline-repo.ts:289 declares its index
+    // under. `StackCouch.ensureIndex` memoises success AND failure per process
+    // (couchdb.ts:164), so this costs at most one `POST _index` per cooldown.
+    try {
+      await couch.ensureIndex(MEDIA_ID_LOOKUP_INDEX);
+    } catch {
+      // Swallowed on purpose: the equality query below needs no index.
+    }
+    const matches = await couch.find(
+      { resourceType: RESOURCE_TYPE, mediaId: { $eq: canonical } },
+      { limit: 1 }
+    );
+    const doc = matches.find((d) => d.resourceType === RESOURCE_TYPE);
+    if (!doc) {
+      return undefined;
+    }
+    return fromDoc(doc);
+  }
+
+  // Backfill one asset's Media ID (ADR-028, issue #1367).
+  //
+  // Reuses the live minting path verbatim — `mintMediaId(couch)`
+  // (data/media-id.ts), the same write-once per-workspace code claim and the
+  // same monotonic number counter `create()` above allocates from — so there is
+  // exactly ONE mechanism and a backfilled identifier cannot collide with a
+  // minted one. One CouchDB database is one workspace here (ADR-028 §2), so the
+  // code and counter this resolves are this workspace's.
+  //
+  // ORDER OF OPERATIONS, and why it is not `updateWithRetry`:
+  //   1. Read the document. Absent or not an asset (e.g. a purged tombstone,
+  //      which carries ASSET_TOMBSTONE_TYPE) -> `not-found`, no mint.
+  //   2. Already carries `administrative.mediaId` -> `already-set`, returning
+  //      BEFORE `mintMediaId`, so no number is allocated and the counter does
+  //      not move. This is the branch a re-run takes for every asset, and it is
+  //      what makes a second run cost nothing but reads.
+  //   3. Mint ONCE, then write under the `_rev` read in the same attempt.
+  //
+  // `updateWithRetry` (couchdb.ts) cannot express step 3's guard: its `patchFn`
+  // must return a body to put, so it has no way to ABANDON the write after
+  // re-reading. This loop needs exactly that — on a conflict it re-reads and, if
+  // a concurrent writer (a live create, or another backfill worker) has since
+  // assigned a Media ID, it keeps THAT value and writes nothing. Hence the
+  // explicit loop, which otherwise follows updateWithRetry's shape: carry the
+  // just-read `_rev`, retry only `isUpdateConflict`, bounded attempts, growing
+  // backoff. The already-minted number is reused across attempts rather than
+  // re-minted, so a conflict costs no numbers.
+  //
+  // A number minted and then abandoned leaves a GAP in the sequence. ADR-028
+  // §6.4 puts gaps in contract and reuse out of it, so losing the race is a
+  // skipped number, never a duplicate identifier.
+  async assignMediaIdIfMissing(id: string): Promise<MediaIdAssignment> {
+    const couch = this.couchFor();
+    const preflight = await couch.get(id);
+    if (!preflight || preflight.resourceType !== RESOURCE_TYPE) {
+      return { outcome: 'not-found' };
+    }
+    const existing = fromDoc(preflight).mediaId;
+    if (existing) {
+      return { outcome: 'already-set', mediaId: existing };
+    }
+
+    const mediaId = await mintMediaId(couch);
+
+    let current: StoredDoc | undefined = preflight;
+    for (let attempt = 1; attempt <= MEDIA_ID_BACKFILL_WRITE_ATTEMPTS; attempt += 1) {
+      if (!current || current.resourceType !== RESOURCE_TYPE) {
+        // The document vanished (or was replaced by a tombstone) between the
+        // preflight read and this attempt. Not a conflict to retry.
+        return { outcome: 'not-found' };
+      }
+      const asset = fromDoc(current);
+      if (asset.mediaId) {
+        // Lost the race. Never overwrite, never reissue: the winner's value
+        // stands and the number minted above is left as a gap.
+        return { outcome: 'already-set', mediaId: asset.mediaId };
+      }
+      try {
+        await couch.put(id, { ...toDoc({ ...asset, mediaId }), _rev: current._rev });
+        return { outcome: 'assigned', mediaId };
+      } catch (err) {
+        if (!isUpdateConflict(err) || attempt === MEDIA_ID_BACKFILL_WRITE_ATTEMPTS) {
+          throw err;
+        }
+        await sleepMs(MEDIA_ID_BACKFILL_BACKOFF_MS * attempt);
+        current = await couch.get(id);
+      }
+    }
+    // Unreachable: the loop above either returns or throws on the last attempt.
+    return { outcome: 'not-found' };
   }
 
   // Resolve by external identifier (issue #576, ADR-019). The persisted document
@@ -382,6 +554,11 @@ export class CouchAssetRepository implements AssetRepository {
   private applyPatch(existing: Asset, patch: UpdateAssetInput): Asset {
     const now = new Date().toISOString();
     const next: Asset = { ...existing, updatedAt: now };
+    // Immutable creator (issue #1369) — the same repository-enforced re-assert
+    // the in-memory tier does (src/data/asset-repo.ts `update`): the value comes
+    // from the freshly re-read document on every retry attempt, so a conflict
+    // retry cannot resurrect or drop it either.
+    next.createdBy = existing.createdBy;
     if (patch.name !== undefined) next.name = patch.name;
     if (patch.description !== undefined) next.description = patch.description;
     if (patch.objectKey !== undefined) next.objectKey = patch.objectKey;
@@ -441,6 +618,16 @@ export class CouchAssetRepository implements AssetRepository {
     }
     if (patch.tags !== undefined) {
       next.tags = normalizeTags(patch.tags);
+      // Per-tag provenance (issue #1360). `applyTagProvenance` is pure, so it is
+      // safe to re-run on every updateWithRetry attempt: each attempt recomputes
+      // from the freshly refetched document's tags + provenance.
+      next.tagProvenance = applyTagProvenance(
+        existing.tags ?? [],
+        existing.tagProvenance,
+        next.tags,
+        patch.tagsAddedBy ?? null,
+        now
+      );
     }
     if (patch.audioTracks !== undefined) {
       next.audioTracks = patch.audioTracks;
@@ -836,7 +1023,12 @@ function toDoc(asset: Asset): Record<string, unknown> {
     // Top-level mirror of descriptive.slug (issue #131) so the workspace-scoped
     // uniqueness check is a simple, indexable Mango selector. Omitted for
     // legacy/slug-less assets.
-    ...(asset.slug ? { slug: asset.slug } : {})
+    ...(asset.slug ? { slug: asset.slug } : {}),
+    // Top-level mirror of administrative.mediaId (ADR-028 D7, issue #1366) so the
+    // by-media-id lookup and the exact-match search filter are simple, indexable
+    // Mango selectors. Conditional, so a document with no Media ID carries no key
+    // (filtering on the mirror therefore cannot see un-backfilled assets).
+    ...(asset.mediaId ? { mediaId: asset.mediaId } : {})
   };
 }
 

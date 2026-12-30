@@ -377,6 +377,30 @@ export type DocStorageTiering = z.infer<typeof StorageTieringSchema>;
 // Asset document (the four-namespace aggregate root)
 // ---------------------------------------------------------------------------
 
+// Per-tag provenance entry (issue #1360). Mirrors the `TagProvenance` type in
+// asset-repo.ts: `addedBy` is the acting principal (null when none was
+// resolvable, including for tags that predate this field) and `addedAt` is an
+// ISO-8601 instant (null when the attach time is unknown).
+export const TagProvenanceSchema = z.object({
+  addedBy: z.string().nullable(),
+  addedAt: z.string().nullable()
+});
+export type DocTagProvenance = z.infer<typeof TagProvenanceSchema>;
+
+// Who created the asset (issue #1369). Mirrors the `CreatedBy` type in
+// asset-repo.ts: `id` is the acting principal recorded at creation time and is
+// REQUIRED whenever the block exists at all; `name` is an OPTIONAL display label
+// that is simply absent when none was supplied. "No creator recorded" is
+// expressed by the WHOLE BLOCK being absent (see administrative.createdBy
+// below), never by a present block with an empty id — so there is exactly one
+// representation of the unknown case and it is the one every pre-#1369 document
+// already has.
+export const CreatedBySchema = z.object({
+  id: z.string().min(1),
+  name: z.string().optional()
+});
+export type DocCreatedBy = z.infer<typeof CreatedBySchema>;
+
 export const AssetDocumentSchema = z.object({
   _id: z.string(), // ULID
   _rev: z.string().optional(), // CouchDB MVCC token
@@ -391,6 +415,17 @@ export const AssetDocumentSchema = z.object({
     slug: z.string().optional(),
     description: z.string().optional(),
     tags: z.array(z.string()).default([]),
+    // Per-tag provenance (issue #1360), keyed by tag value. `tags` above stays
+    // the source of truth for membership; this map only annotates it.
+    //
+    // BACKWARD COMPATIBILITY (no data migration): the field is OPTIONAL, so
+    // every document written before #1360 still parses — it simply has no map,
+    // and `fromAssetDocument` maps that to `tagProvenance: undefined`, which
+    // reads as `{ addedBy: null, addedAt: null }` per tag. Both members are
+    // nullable for the same reason, so a tag attached by an unidentifiable
+    // actor is storable without fabricating one. `schemaVersion` is therefore
+    // NOT bumped: this is a purely additive, optional field.
+    tagProvenance: z.record(TagProvenanceSchema).optional(),
     language: z.string().optional(),
     custom: z.record(z.unknown()).default({})
   }),
@@ -410,6 +445,19 @@ export const AssetDocumentSchema = z.object({
   administrative: z.object({
     createdAt: z.string(),
     updatedAt: z.string(),
+    // WHO created the asset (issue #1369), recorded once at creation time and
+    // immutable afterwards. It sits here beside `createdAt` — the WHEN of the
+    // same event — because it is system-owned provenance (ADR-005
+    // `administrative`), NOT editorial content a caller may patch under
+    // `descriptive`.
+    //
+    // BACKWARD COMPATIBILITY (no data migration, no schemaVersion bump): the
+    // field is OPTIONAL, so every document written before #1369 still parses —
+    // it simply carries no block, and `fromAssetDocument` maps that to
+    // `createdBy: null`, which is what the read contract publishes. The same
+    // absence is written for an asset created on a path with no resolvable
+    // principal, so "legacy" and "unattributable" are one byte-identical shape.
+    createdBy: CreatedBySchema.optional(),
     source: z.object({
       method: z.enum(ASSET_SOURCE_METHODS),
       originUri: z.string().optional()
@@ -443,7 +491,15 @@ export const AssetDocumentSchema = z.object({
     // before #1097 (field absent) still deserialize; no schemaVersion bump is
     // required, all v1 documents remain valid, and an absent value keeps the
     // previous first-listed-stack resolution.
-    stackName: z.string().optional()
+    stackName: z.string().optional(),
+    // Media ID (ADR-028 D7, issue #1366): the short, human-quotable permanent
+    // identifier `<CODE>-<NUMBER>`, minted by the repository on create. SYSTEM-OWNED
+    // provenance, so it sits here beside `externalIdentifiers` and `stackName` and
+    // NOT under user-writable `descriptive` where `slug` lives — a caller must not
+    // be able to change it through the editorial patch path. Optional so documents
+    // written before #1366 (field absent) still deserialize; no schemaVersion bump
+    // is required and all v1 documents remain valid.
+    mediaId: z.string().optional()
   }),
 
   structural: z
@@ -620,6 +676,13 @@ export function toAssetDocument(
       slug: asset.slug,
       description: asset.description,
       tags: asset.tags ?? [],
+      // Per-tag provenance (issue #1360). Written only when there is something
+      // to write, so an asset with no provenance round-trips with the field
+      // ABSENT — byte-identical to a pre-#1360 document.
+      tagProvenance:
+        asset.tagProvenance && Object.keys(asset.tagProvenance).length > 0
+          ? asset.tagProvenance
+          : undefined,
       custom: (asset.metadata as Record<string, unknown>) ?? {}
     },
     technical: technicalFromAsset(asset),
@@ -673,6 +736,23 @@ export function toAssetDocument(
   // round-trip with the field absent — the documented legacy case.
   if (asset.stackName) {
     doc.administrative.stackName = asset.stackName;
+  }
+  // Media ID (issue #1366). Only persisted when the asset actually carries one,
+  // so pre-#1366 assets round-trip with the field absent (back-compat), mirroring
+  // the externalIdentifiers / stackName pattern above.
+  if (asset.mediaId) {
+    doc.administrative.mediaId = asset.mediaId;
+  }
+  // Immutable creator (issue #1369). Written ONLY when a creator was actually
+  // recorded, so an asset with none (`null`/`undefined`) round-trips with the
+  // field ABSENT — byte-identical to a pre-#1369 document — and the two unknown
+  // states cannot diverge in storage. `name` is likewise written only when
+  // present, so "no display name" is absence rather than an empty string.
+  if (asset.createdBy && asset.createdBy.id) {
+    doc.administrative.createdBy =
+      asset.createdBy.name !== undefined
+        ? { id: asset.createdBy.id, name: asset.createdBy.name }
+        : { id: asset.createdBy.id };
   }
   if (asset.objectKey) {
     doc.administrative.storage = {
@@ -989,6 +1069,13 @@ export function fromAssetDocument(doc: AssetDocument): Asset {
         ? doc.descriptive.custom
         : undefined,
     tags: doc.descriptive.tags && doc.descriptive.tags.length > 0 ? doc.descriptive.tags : undefined,
+    // Per-tag provenance (issue #1360). Absent (pre-#1360 document) or empty
+    // both map to undefined, which `tagProvenanceFor()` reads as
+    // `{ addedBy: null, addedAt: null }` for each tag — no migration needed.
+    tagProvenance:
+      doc.descriptive.tagProvenance && Object.keys(doc.descriptive.tagProvenance).length > 0
+        ? doc.descriptive.tagProvenance
+        : undefined,
     audioTracks: doc.structural?.editorialAudio,
     subtitleTracks: doc.structural?.editorialSubtitles,
     // TAMS addressing (issue #165). Absent block / empty arrays map back to
@@ -1016,6 +1103,19 @@ export function fromAssetDocument(doc: AssetDocument): Asset {
     // Durable stack identity (issue #1097). Absent on pre-#1097 documents, which
     // read back as undefined and keep the first-listed-stack behaviour.
     stackName: doc.administrative.stackName,
+    // Media ID (issue #1366). Absent on pre-#1366 documents, which read back as
+    // undefined — the documented legacy case until the backfill runs.
+    mediaId: doc.administrative.mediaId,
+    // Immutable creator (issue #1369). An absent block — every pre-#1369
+    // document, and every asset created with no resolvable principal — reads
+    // back as the CONCRETE `null` the API publishes, rather than `undefined`,
+    // so no read path has to distinguish "legacy" from "none" and nothing fails
+    // on a legacy asset.
+    createdBy: doc.administrative.createdBy
+      ? doc.administrative.createdBy.name !== undefined
+        ? { id: doc.administrative.createdBy.id, name: doc.administrative.createdBy.name }
+        : { id: doc.administrative.createdBy.id }
+      : null,
     createdAt: doc.administrative.createdAt,
     updatedAt: doc.administrative.updatedAt
   };
